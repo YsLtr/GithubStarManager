@@ -8,15 +8,16 @@
 
 ## 本轮交接：4.25.0 —— 恢复窗口仓库名直链（issue #6）
 
-交接时间：**2026-12-15 17:07 +0800**；分支 `master`。
+交接时间：**2026-12-15 17:25 +0800**（含 17:17 的点击范围修正）；分支 `master`。
 
 - **问题**（issue #6）：TM 菜单「♻️ 取消/异常的 Star 仓库」两个分区的每行只有 `owner/repo` 文本。想二次确定一个条目（尤其异常分区的 404/410/451 只是**同步那一刻**的判定）只能关窗、回页面、手动拼地址。
 - **改动**（`src/ui/restoreMenu.ts`）：两个分区的行内仓库名换 `repoNameEl()` —— `owner/repo` 可解析 ⇒ `<a href="https://github.com/<owner>/<repo>" target="_blank" rel="noopener noreferrer">`（`repoSiteUrl()` 校验恰好两段、不含空白，两段各自 `encodeURIComponent`）；不可解析（旧条目 `name` 缺失、`listRestorable()` 退回数字 repoId）⇒ 纯文本、**不猜地址**。链接色走 `theme.accentFg`、常显下划线，不写字面量；提示行补「点击仓库名可在新标签页打开仓库核对」。
+- **点击范围只覆盖高亮文字（用户反馈，已修）**：第一版把 `flex:1 1 auto` 直接加在 `<a>` 上 ⇒ 为保持行对齐链接盒子吃满剩余宽度，实测 `owner2/repo2` 锚点宽 **287.6px**、文字仅 **77.8px**，点名字右侧空白也跳转。现在 `repoNameEl()` 返回**外层 `<span>`（承载 flex/fontSize/wordBreak）＋里面的内联 `<a>`**：外层继续吃满剩余宽度（行对齐不变），`<a>` 按内联元素只包文字。**`<a>` 自己不得带 `flex:1`**（D40 第 ⑤ 条）。
 - **为何必须新标签页**：同页跳转会卸载页面 ⇒ 恢复窗口（勾选集、剩余时长）与正在跑的批量恢复（`restoreMany` 串行循环）一起没了，后续请求直接中断且拿不到汇总。链接在执行中**不禁用**（新标签页不影响原页面的队列）。
 - **README（中英）**：菜单名改为现行「♻️ 取消/异常的 Star 仓库」（4.22.0 起就已过期），恢复段补「点仓库名在新标签页打开仓库核对」，功能表加「核对恢复 / 异常条目」一行。
-- **回归守卫**：`tests/diag/assert-restore-links.js`（复用 `gen-tombstone-harness.cjs` 夹具，账号 997）：4 条预置行全是 `<a>` 且 href/target/rel/尺寸正确、原有按钮与勾选框仍在；临时塞入 `name: ''` 的宽限期条目 ⇒ 退回 `<span>` 且无 href。结果 `errors: []`、`steps = rows=4 … / fallback=SPAN href=null / closed=true`。
-- **受信任点击**（CDP `Input.dispatchMouseEvent` 三连，不是合成事件）：点 `owner2/repo2` 链接 ⇒ 新标签页打开 `https://github.com/owner2/repo2`（Page not found），原标签页的恢复窗口仍开着。**注**：`agent-browser-cli click` 那一发的 click 是 `isTrusted:false`，合成点击不弹新标签页 —— 不能用它验证「新标签页」。
-- **验证**：`npm run check` 绿（本机无 pnpm，脚本等价：tsc + 主题守卫 + build）、dist **238.97 kB**、`@grant` 恰 5 项；`npm run test:api` 37；`npm run test:exportimport` 183。
+- **回归守卫**：`tests/diag/assert-restore-links.js`（复用 `gen-tombstone-harness.cjs` 夹具，账号 997）：4 条预置行都是「外层 span（`flex-grow:1`）＋内联 `<a>`」且 href/target/rel 正确，**锚点盒子宽度 == Range 文字宽度**（`hit owner2/repo2=77.8/77.8 holder=287.6`），原有按钮与勾选框仍在；临时塞入 `name: ''` 的宽限期条目 ⇒ 退回 `<span>` 且无 href / 无 `<a>`。结果 `errors: []`。
+- **受信任点击**（CDP `Input.dispatchMouseEvent` 三连，不是合成事件）：点 `owner2/repo2` **文字** ⇒ 新标签页打开 `https://github.com/owner2/repo2`（Page not found），原标签页的恢复窗口仍开着；点**同一行、名字右侧的空白**（holder 内、anchor 外）⇒ 事件目标是外层 `SPAN`、不新开标签页、窗口保持打开。**注**：`agent-browser-cli click` 那一发的 click 是 `isTrusted:false`，合成点击不弹新标签页 —— 不能用它验证「新标签页」。
+- **验证**：`npm run check` 绿（本机无 pnpm，脚本等价：tsc + 主题守卫 + build）、dist **239.02 kB**、`@grant` 恰 5 项；`npm run test:api` 37；`npm run test:exportimport` 183。
 - **边界**：夹具是 `file://`，**未在真实 GitHub 页面**开窗复验；暗色主题也未单独复验（链接色走已由 D35 守卫的 `theme.accentFg`）；链接按本地保存的 name 生成、不做 API 重解析（窗口零网络）；变化简报通知里的仓库名不在范围。
 - 决策全文：`docs/adr/0017-restore-window-repo-links.md`（D40）；实施与逐条验证：`docs/plans/archive/2026/2026-12-15-restore-window-repo-links.md`。
 
@@ -197,7 +198,7 @@
 
 - **D39 · 墓碑与宽限期随导出包走**（4.23.0，全文 `docs/adr/0016`）：`data` 段新增两段**可选**载荷 `tombstones` / `grace`，**只在非空时写入**（`schemaVersion` 仍 1）。它们承载的是「网格上已经看不到的仓库」—— 墓碑的元数据与宽限期的标签/备注**没有任何别的重建路径**（同步永远拉不回来），不带就是永久丢失。四条不可动的形状：① **导入顺序不可换**：先墓碑 → 再宽限期 → 最后 `tags`/`notes` 主循环（墓碑先进缓存，主循环才会把它的标签/备注写活区而不是判成「本地没有」丢进宽限期）；② 墓碑遇到**本地缓存已有**的仓库一律**跳过**（本地权威，可能已 re-star / 已重新同步，绝不拿旧快照覆盖，也不给它补打墓碑）；③ 宽限期条目按包里的**原始 `unstarredAt`** 重建（`restorePendingFromExport`，**已超时就丢弃**，不建也不续命）；但**本地已 star 时改成把标签/备注直接写活区**；④ 写活区的胜负规则**只有一份实现**（`applyToActive()`），新增去向必须复用它 —— 风险 23 的成因就是同一条规则有两份实现。同一 `repoId` 同时出现在 `grace` 段与 `tags`/`notes` 段时以**宽限期段为准**。
 
-- **D40 · 恢复窗口的仓库名是直链**（4.25.0，issue #6，全文 `docs/adr/0017`）：TM 菜单「♻️ 取消/异常的 Star 仓库」两个分区的行内仓库名，在可解析为 `owner/repo` 时必须是 `<a href="https://github.com/<owner>/<repo>">`，**`target="_blank"` + `rel="noopener noreferrer"`** —— 同页跳转会卸载页面、连正在跑的批量恢复（`restoreMany` 串行循环）一起中断。解析不出（旧条目只剩数字 repoId）⇒ 纯文本、**不猜地址**。四条不可动的形状：① 两个分区共用 `repoNameEl()`，不得各写一份；② 链接色只走 `theme.accentFg`（D35），不写字面量；③ 执行批量恢复期间链接**不禁用**（新标签页不影响原页面的队列）；④ 窗口打开**零网络** —— 名称取本地保存的数据，不做 `/repositories/{id}` 重解析（D34 的 API 通路不在这里用）。新增列表/分区若展示仓库名，复用这份实现。
+- **D40 · 恢复窗口的仓库名是直链**（4.25.0，issue #6，全文 `docs/adr/0017`）：TM 菜单「♻️ 取消/异常的 Star 仓库」两个分区的行内仓库名，在可解析为 `owner/repo` 时必须是 `<a href="https://github.com/<owner>/<repo>">`，**`target="_blank"` + `rel="noopener noreferrer"`** —— 同页跳转会卸载页面、连正在跑的批量恢复（`restoreMany` 串行循环）一起中断。解析不出（旧条目只剩数字 repoId）⇒ 纯文本、**不猜地址**。五条不可动的形状：① 两个分区共用 `repoNameEl()`，不得各写一份；② 链接色只走 `theme.accentFg`（D35），不写字面量；③ 执行批量恢复期间链接**不禁用**（新标签页不影响原页面的队列）；④ 窗口打开**零网络** —— 名称取本地保存的数据，不做 `/repositories/{id}` 重解析（D34 的 API 通路不在这里用）；⑤ **点击范围只覆盖高亮文字**：外层 `<span>` 才是 `flex: 1 1 auto` 的项（吃满剩余宽度保持行对齐），`<a>` 在里面当内联元素、**不得自己带 `flex:1`** —— 否则链接盒子随 flex 撑开，点名字右侧空白也会跳转（实测改前 287.6px vs 文字 77.8px）。新增列表/分区若展示仓库名，复用这份实现。
 
 ---
 

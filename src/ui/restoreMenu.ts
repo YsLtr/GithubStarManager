@@ -12,6 +12,8 @@
 // - 每行的仓库名是**直链**（issue #6）：`owner/repo` ⇒ 新标签页打开仓库页，供二次确定。
 //   必开新标签页 —— 同页跳转会把整个窗口（以及正在跑的批量恢复）一起带走；
 //   解析不出 `owner/repo`（旧条目只剩数字 repoId）时退回纯文本，不造必然 404 的链接。
+//   **只有高亮文字可点**：外层 span 吃满剩余宽度（保持行对齐），`<a>` 自己不当 flex 项，
+//   否则链接盒子随 flex 撑开，名字右侧的空白也变成可点区域（用户反馈）。
 //
 // 样式全内联（同 exportImportMenu：TM 菜单可在任意 github.com 页面打开，不能依赖只有
 // Stars 视图才注入的样式表）。**颜色/投影一律在打开时从页面现场解析**（`ui/theme.ts`）：
@@ -318,6 +320,10 @@ function openRestoreDialog(): void {
    * 行内的仓库名。`owner/repo` 可解析 ⇒ `<a target=_blank>` 直链（issue #6，供二次确定）；
    * 不可解析 ⇒ 纯文本。两个分区共用这一份，别各写一份 span/a。
    * 链接色走 `theme.accentFg`（D35：不许写颜色字面量；空串时保持继承）。
+   *
+   * 可点击范围只覆盖文字：**外层 `<span>` 才是 flex 项**（`flex: 1 1 auto` 吃满剩余宽度，
+   * 保持「元信息/剩余时长/按钮」靠右），`<a>` 放在里面按普通内联元素排 ——
+   * 给 `<a>` 直接加 `flex: 1` 会让它的盒子撑满整段空白，点名字右边也会跳转（用户反馈的缺陷）。
    */
   function repoNameEl(name: string): HTMLElement {
     const base: Partial<CSSStyleDeclaration> = {
@@ -327,8 +333,8 @@ function openRestoreDialog(): void {
     };
     const url = repoSiteUrl(name);
     if (!url) return el('span', base, name);
+    const holder = el('span', base);
     const link = el('a', {
-      ...base,
       color: theme.accentFg,
       textDecoration: 'underline',
       textUnderlineOffset: '2px',
@@ -338,7 +344,8 @@ function openRestoreDialog(): void {
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
     link.title = '在新标签页打开仓库';
-    return link;
+    holder.appendChild(link);
+    return holder;
   }
 
   function bindRow(entry: RestorableEntry): void {

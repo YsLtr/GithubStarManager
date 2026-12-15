@@ -22,6 +22,10 @@
 - 链接色只走 `theme.accentFg`（D35；空串时保持继承），不写字面量；常显下划线（内联样式没有 `:hover`，
   下划线是不依赖 JS 的唯一静态提示）；
 - 两个分区共用 `repoNameEl()`，不得各写一份。
+- **只有高亮文字可点**（用户反馈补的硬约束）：外层 `<span>` 才是 `flex: 1 1 auto` 的 flex 项
+  （吃满剩余宽度，保持「元信息 / 剩余时长 / 按钮」靠右），`<a>` 放在里面当普通内联元素。
+  **`<a>` 自己不得带 `flex: 1`** —— 那样链接盒子会随 flex 撑满整段空白，点名字右侧也会跳转
+  （实测改前链接宽 287.6px、文字只有 77.8px）。点击范围只覆盖文字（换行时覆盖每一行文字）。
 
 ## 已知代价 / 边界
 
@@ -36,7 +40,10 @@
 ## 验证
 
 `tests/diag/assert-restore-links.js`（夹具 `gen-tombstone-harness.cjs`，账号 997）：已取消 1 条 +
-异常 3 条全部为 `<a>`，href / target / rel 正确、链接尺寸非零；临时插入一条 `name: ''` 的宽限期条目
-⇒ 行内是 `<span>` 且无 href。**受信任 CDP 点击**（`Input.dispatchMouseEvent`）点 owner2/repo2
-⇒ 新开标签页 `https://github.com/owner2/repo2`（Page not found），原标签页的窗口仍开着。
+异常 3 条全部是「外层 span（flex-grow:1）+ 内联 `<a>`」，href / target / rel 正确、链接尺寸非零，
+且 **`<a>` 盒子宽度 == 文字宽度**（`hit owner2/repo2=77.8/77.8 holder=287.6`）；临时插入一条
+`name: ''` 的宽限期条目 ⇒ 行内是 `<span>` 且无 href / 无 `<a>`。
+**受信任 CDP 点击**（`Input.dispatchMouseEvent`）：点 owner2/repo2 **文字** ⇒ 新开标签页
+`https://github.com/owner2/repo2`（Page not found），原标签页的窗口仍开着；点**同一行、名字右侧的
+空白**（holder 内、anchor 外）⇒ 事件目标是外层 `SPAN`，不新开标签页。
 `pnpm check`（等价的 `npm run check`）绿、`test:api` 37、`test:exportimport` 183、`@grant` 恰 5 项。

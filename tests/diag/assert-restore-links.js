@@ -6,9 +6,11 @@
 //   agent-browser-cli open --focus "file:///<repo>/.diag/tombstone-harness.html?tab=stars"
 //   agent-browser-cli exec --tab <id> --file tests/diag/assert-restore-links.js
 //
-// 覆盖：① 两个分区（已取消 / 异常）的全部预置条目都渲染成 <a>，href = https://github.com/<owner>/<repo>，
-// target=_blank 且 rel 含 noopener；② 名称解析不出 owner/repo（只剩数字 repoId）时退回纯文本，
-// 不造必然 404 的链接；③ 窗口原有的关闭 / 勾选 / 恢复按钮仍在（加链接没有把行结构改坏）。
+// 覆盖：① 两个分区（已取消 / 异常）的全部预置条目，行内仓库名 = 外层 span（吃满剩余宽度）
+// 里的内联 <a>，href = https://github.com/<owner>/<repo>，target=_blank 且 rel 含 noopener；
+// ② **<a> 的盒子宽度 == 文字宽度**（点击范围只覆盖高亮文字，名字右侧的空白不跳转 —— 用户反馈）；
+// ③ 名称解析不出 owner/repo（只剩数字 repoId）时退回纯文本，不造必然 404 的链接；
+// ④ 窗口原有的关闭 / 勾选 / 恢复按钮仍在（加链接没有把行结构改坏）。
 // 夹具 URL 必须带 ?tab=stars，否则脚本不转换；链接断言不依赖卡片网格，但需要菜单已注册。
 return (async function () {
   const out = { errors: [], steps: [] };
@@ -44,11 +46,20 @@ return (async function () {
         out.errors.push('缺少预置条目: ' + want);
         continue;
       }
-      const n = nameNode(row);
-      if (n.tagName !== 'A') {
-        out.errors.push(want + ' 不是链接，而是 ' + n.tagName);
+      const holder = nameNode(row);
+      const n = holder.querySelector('a');
+      if (!n) {
+        out.errors.push(want + ' 不是链接（行内没有 <a>）');
         continue;
       }
+      if (holder.tagName !== 'SPAN') {
+        out.errors.push(want + ' 的外层不是 span，而是 ' + holder.tagName);
+      }
+      // 外层 span 是吃满剩余宽度的 flex 项；<a> 不能自己当 flex 项（否则点右侧空白也跳）
+      if (getComputedStyle(holder).flexGrow !== '1') {
+        out.errors.push(want + ' 的外层容器没有 flex-grow:1（holder=' + getComputedStyle(holder).flexGrow + '）');
+      }
+      if (n.parentElement !== holder) out.errors.push(want + ' 的 <a> 不在外层 span 里');
       const href = n.getAttribute('href');
       if (href !== 'https://github.com/' + want) out.errors.push(want + ' href 不对: ' + href);
       if (n.getAttribute('target') !== '_blank') out.errors.push(want + ' 没有在新标签页打开（target）');
@@ -57,6 +68,21 @@ return (async function () {
       // 链接必须真的在当前窗口里、可被键盘/鼠标点到（不是 display:none 或零尺寸）
       const rect = n.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) out.errors.push(want + ' 链接尺寸为 0');
+      // 点击范围锁：<a> 的盒子宽度只能等于它的文字（单行夹具里两者相等；多行时是各行并集）
+      const range = document.createRange();
+      range.selectNodeContents(n);
+      const textRect = range.getBoundingClientRect();
+      const holderRect = holder.getBoundingClientRect();
+      out.steps.push(
+        'hit ' + want + '=' + rect.width.toFixed(1) + '/' + textRect.width.toFixed(1) +
+          ' holder=' + holderRect.width.toFixed(1)
+      );
+      if (rect.width > textRect.width + 1.5) {
+        out.errors.push(
+          want + ' 链接盒子宽 ' + rect.width.toFixed(1) + ' > 文字宽 ' + textRect.width.toFixed(1) +
+            '（点击范围超出高亮文字）'
+        );
+      }
     }
 
     // 窗口原有结构未被改坏：4 个恢复/删除按钮 + 4 个勾选框 + 关闭按钮
@@ -89,6 +115,7 @@ return (async function () {
         out.steps.push('fallback=' + n.tagName + ' href=' + (n.getAttribute('href') || 'null'));
         if (n.tagName !== 'SPAN') out.errors.push('无 owner/repo 的条目应渲染为纯文本，实际 ' + n.tagName);
         if (n.hasAttribute('href')) out.errors.push('无 owner/repo 的条目不应带 href');
+        if (n.querySelector('a')) out.errors.push('无 owner/repo 的条目不应包含 <a>');
       }
     } finally {
       delete store[key][fallbackId];
