@@ -4,9 +4,12 @@
    base.css / persistent.css 的 (min-width: 768px) 与 wide.css 的 (min-width: 1200px)。 */
 @media (min-width: 768px) {
 
-  /* ===== 1. 页面容器加宽 ===== */
+  /* ===== 1. 页面容器加宽 =====
+     **不设上限**：卡片列数由下方 `repeat(auto-fill, minmax(340px, 1fr))` 自适应决定，
+     容器一旦封顶列数就被锁死（原 1600px 时主内容区约 1160px ⇒ 最多 3 列）。
+     让容器随视口铺开，1920 / 2560 / 3440 等宽屏上列数继续增加、不再有硬上限。 */
   .container-xl {
-    max-width: 1600px !important;
+    max-width: none !important;
   }
 
   /* ===== 2. 缩小左侧个人资料侧边栏 ===== */

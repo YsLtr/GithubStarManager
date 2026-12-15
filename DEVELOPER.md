@@ -441,7 +441,7 @@ GitHub API (PAT)                                GitHub DOM（无缓存 / 详情�
 - **布局规则一律带 `gsm-stars-layout` 标记**（base.css / wide.css / persistent.css 三张表）：`--Layout-sidebar-width`、
   `grid-template-columns`、`.Layout-sidebar` / `.Layout-main` 的宽度与轨道，**全部**按标记限定，绝不按骨架类
   （`.Layout--sidebarPosition-start`）裸选 —— 登出的 profile 页有两个那种布局，页头会被一起改写（D26 / ADR 0009 追加 6）。
-  唯一的例外是 `.container-xl{max-width:1600px}`（祖先无法用后代标记限定，已登记为风险 18）。
+  唯一的例外是 `.container-xl{max-width:none}`（祖先无法用后代标记限定，已登记为风险 18；不封顶是为了让宽屏网格继续增列）。
 - **`gsm-stars-layout` 标记只管尺寸，不管过渡**：base/wide 的**尺寸**规则（侧栏宽度、三栏轨道、头像大小、
   侧栏内部排版）必须认标记；`persistent.css` 的**过渡**规则必须**不认**标记 —— 撤尺寸规则与摘标记在
   `exitStarsView` 的同一个同步任务里，过渡若认标记就没有 after-change 声明可依 ⇒ 回弹不启动、尺寸瞬跳
@@ -842,7 +842,7 @@ filterState.totalPages    // ceil(count / NATIVE_PAGE_SIZE)
 - **产物单文件**：构建产物必须是单个 `.user.js`，不得使用 `@require` 拉外部运行时。
 - **无运行时依赖**：只用浏览器原生 API + GM API。`package.json` 里的依赖全部是 devDependencies。
 - **仅桌面端，且窄视口必须完全惰性**（4.9.1，4.9.2 审查补全）：`<768px` 下脚本**什么都不做** —— 不注入样式表、不建节点、不改 GitHub DOM、不弹任何 UI、不发进页自动同步、**不拦截原生交互**（搜索框的 submit/Enter 必须放行）。所有入口都有视口门（`ensureStyles` / `showSetupBanner` / `applyHideListsGate` / `hideListsSection` / `applyFilters` / `scheduleProbeSync` / turbo 各回调 / `search.ts` 两个回调；**数量以 `grep -rn 'isDesktop()' src/` 为准**），回滚走 `viewTeardown.ts`。**新增任何写 DOM 或挂监听的代码都要自带这道门，且监听要能随 teardown 释放**，否则就是在手机上制造"残次内容"。
-- **三栏响应式布局**：768–1199px 隐藏左右侧边栏只留主内容区；≥1200px 为左侧资料栏（180px）+ 中间卡片网格 + 右侧 Starred Topics（220px）。
+- **三栏响应式布局**：768–1199px 隐藏左右侧边栏只留主内容区；≥1200px 为左侧资料栏（180px）+ 中间卡片网格 + 右侧 Starred Topics（220px）。卡片网格用 `repeat(auto-fill, minmax(340px, 1fr))` 自适应列数，外层 `.container-xl` **不设 max-width 上限** ⇒ 列数只随视口宽度增加，没有硬性列数上限。
 - **GM API 用法**：一律走 `src/gm.ts` 的 `gmGet / gmSet / gmAddStyle / gmRegisterMenuCommand / gmOpenInTab / gmDownloadFile`（**调用时**判定可用性，document-start 时晚到/缺席都安全，附 localStorage 兜底与迁移）；**禁止** `import { GM_* } from '$'`（bundle 顶部一次性捕获会在 document-start 固化成 undefined）。`@grant` 在 `vite.config.ts` **显式声明**，不要依赖插件自动推断。
   - 4.9.1 起 `@grant` 只有 5 项（`GM_getValue` / `GM_setValue` / `GM_registerMenuCommand` / `GM_openInTab` / `GM_download`）。**TM 的能力徽标是按声明的 `@grant` 数组生成的（不做调用分析）**，所以「能少声明就少声明」是用户可见的收益，不是洁癖：能走原生 `fetch` 就别要 `GM_xmlhttpRequest`，能用 `GM_registerMenuCommand` 的 `{ id }` 原地更新就别要 `GM_unregisterMenuCommand`（`id` 是 **TM 5.0**+ 的参数，VM 2.15.9+ 同语义；老版 TM 忽略它却仍返回 id，会累积重复菜单项 —— 功能不受影响）。新增授权前先问「有没有不依赖授权的通道」。
 - **敏感键不入镜像**：新增敏感存储键必须同步加进 `gm.ts` 的 `SENSITIVE_KEYS`。
