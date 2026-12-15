@@ -9,6 +9,9 @@
 // - **不自动重试**；
 // - 只列**仍在 24h 宽限期内**的条目（超期即删除标签/备注，不留墓碑行）；
 // - 每条显示**剩余时长**（列表按剩余时间升序，最该先处理的在前）。
+// - 每行的仓库名是**直链**（issue #6）：`owner/repo` ⇒ 新标签页打开仓库页，供二次确定。
+//   必开新标签页 —— 同页跳转会把整个窗口（以及正在跑的批量恢复）一起带走；
+//   解析不出 `owner/repo`（旧条目只剩数字 repoId）时退回纯文本，不造必然 404 的链接。
 //
 // 样式全内联（同 exportImportMenu：TM 菜单可在任意 github.com 页面打开，不能依赖只有
 // Stars 视图才注入的样式表）。**颜色/投影一律在打开时从页面现场解析**（`ui/theme.ts`）：
@@ -31,6 +34,16 @@ function closeDialog(): void {
     keyHandler = null;
   }
   document.querySelector('.gsm-restore-overlay')?.remove();
+}
+
+/**
+ * 仓库名 → 仓库页地址。只接受 `owner/repo` 两段（且不含空白）；否则返回 null，
+ * 调用方渲染成纯文本 —— 例如极早期条目 name 缺失、只剩数字 repoId 时，不能猜地址。
+ */
+function repoSiteUrl(name: string): string | null {
+  const parts = name.split('/');
+  if (parts.length !== 2 || !parts[0] || !parts[1] || /\s/.test(name)) return null;
+  return `https://github.com/${parts.map(encodeURIComponent).join('/')}`;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -83,7 +96,7 @@ function openRestoreDialog(): void {
   const hint = el(
     'div',
     { fontSize: '13px', color: theme.fgMuted },
-    '取消 star 的仓库：标签与备注保留 24 小时，期间可恢复。异常仓库：同步确认已无法访问（404/410/451），卡片显示为灰色，仍可筛选与编辑。',
+    '取消 star 的仓库：标签与备注保留 24 小时，期间可恢复。异常仓库：同步确认已无法访问（404/410/451），卡片显示为灰色，仍可筛选与编辑。点击仓库名可在新标签页打开仓库核对。',
   );
 
   const status = el('div', { fontSize: '13px', color: theme.fgMuted, minHeight: '18px' });
@@ -301,6 +314,33 @@ function openRestoreDialog(): void {
     refreshButtons();
   }
 
+  /**
+   * 行内的仓库名。`owner/repo` 可解析 ⇒ `<a target=_blank>` 直链（issue #6，供二次确定）；
+   * 不可解析 ⇒ 纯文本。两个分区共用这一份，别各写一份 span/a。
+   * 链接色走 `theme.accentFg`（D35：不许写颜色字面量；空串时保持继承）。
+   */
+  function repoNameEl(name: string): HTMLElement {
+    const base: Partial<CSSStyleDeclaration> = {
+      flex: '1 1 auto',
+      fontSize: '14px',
+      wordBreak: 'break-all',
+    };
+    const url = repoSiteUrl(name);
+    if (!url) return el('span', base, name);
+    const link = el('a', {
+      ...base,
+      color: theme.accentFg,
+      textDecoration: 'underline',
+      textUnderlineOffset: '2px',
+    }, name);
+    link.href = url;
+    // 必须新标签页：同页跳转会把恢复窗口连同正在跑的批量恢复一起带走
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.title = '在新标签页打开仓库';
+    return link;
+  }
+
   function bindRow(entry: RestorableEntry): void {
     const row = el('div', {
       display: 'flex',
@@ -324,7 +364,7 @@ function openRestoreDialog(): void {
       refreshButtons();
     });
 
-    const name = el('span', { flex: '1 1 auto', fontSize: '14px', wordBreak: 'break-all' }, entry.name);
+    const name = repoNameEl(entry.name);
 
     const marks: string[] = [];
     if (entry.tags.length > 0) marks.push(`${entry.tags.length} 个标签`);
@@ -399,7 +439,7 @@ function openRestoreDialog(): void {
       refreshButtons();
     });
 
-    const name = el('span', { flex: '1 1 auto', fontSize: '14px', wordBreak: 'break-all' }, entry.name);
+    const name = repoNameEl(entry.name);
 
     const marks: string[] = [];
     if (entry.tags.length > 0) marks.push(`${entry.tags.length} 个标签`);

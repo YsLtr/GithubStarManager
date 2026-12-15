@@ -33,6 +33,7 @@
 | [`2026-10-27-inline-edit-teardown-after-gesture.md`](archive/2026/2026-10-27-inline-edit-teardown-after-gesture.md) | 4.21.0：编辑器 DOM 收尾排到「按下到松开」之后（D37，issue #4） |
 | [`2026-10-27-tombstone-abnormal-stars.md`](archive/2026/2026-10-27-tombstone-abnormal-stars.md) | 4.22.0：墓碑 —— 仓库消失与手动取消 star 分开（D38，issue #5） |
 | [`2026-10-27-export-tombstone-grace.md`](archive/2026/2026-10-27-export-tombstone-grace.md) | 4.23.0：墓碑与宽限期随导出包走（D39） |
+| [`2026-12-15-restore-window-repo-links.md`](archive/2026/2026-12-15-restore-window-repo-links.md) | 4.25.0：恢复窗口仓库名直链（D40，issue #6） |
 
 ## 开放问题
 

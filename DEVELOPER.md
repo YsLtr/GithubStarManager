@@ -208,6 +208,8 @@ src/
     restoreMenu.ts    TM 菜单「♻️ 取消/异常的 Star 仓库」（4.9.0 起；4.22.0 拆两区）：已取消的可勾选/单条恢复 +
                       进度/取消；异常（墓碑）只能单条或全部删除（连带标签/备注）
                       （4.19.3 起全部配色取自 `theme.ts` 的 `resolveUiTheme()`）
+                      —— **4.25.0（D40，issue #6）行内仓库名是直链**：`owner/repo` ⇒ 新标签页打开仓库，
+                      不可解析（只剩数字 repoId）⇒ 纯文本；两个分区共用 `repoNameEl()`，链接色走 `theme.accentFg`
     tagFilter.ts      标签 pill、筛选栏（原位重绘 = 共现收窄，勾选不关 popover）、pill 选中态同步、refreshTagFilterBar（候选刷新唯一入口）
     hideListsMenu.ts  TM 菜单「🙈 隐藏 Lists 区块」开关（持久键 stars_hide_lists + 标签刷新 + 门控即时生效）
     notes.ts          备注渲染与编辑
@@ -679,7 +681,7 @@ ID 不可见、名称复用到不同 ID、或目标完全缺失时明确失败�
 
 - **恢复 = 真实远端写请求**：`restoreOne()` 走队列 → `setStarState(..., true)` → 成功才 `markRepoStarred()`（复原标签/备注）+ `syncCardAfterStarChange()`。**禁止只做本地回滚**（那会制造「本地有星、远端无星」，下一轮同步又判成外部取关）。
 - `restoreMany()` **逐条 await**（严格串行）、执行中**可取消**（只停后续，已发出的不回滚）、**不自动重试**、无数量阈值；限流或凭证失效停止后续。
-- TM 菜单「♻️ 取消/异常的 Star 仓库」（4.22.0 起两区）：已取消区 = 可勾选 + 一键「恢复选中」+ **每行一个 ☆ 恢复 按钮**；`confirm` 显示条数与预估耗时（≥1s/条）。异常区 = 墓碑行（`listTombstones()`），只能单条/全部删除（「删除全部异常」，连带标签与备注，不可撤销）。
+- TM 菜单「♻️ 取消/异常的 Star 仓库」（4.22.0 起两区）：已取消区 = 可勾选 + 一键「恢复选中」+ **每行一个 ☆ 恢复 按钮**；`confirm` 显示条数与预估耗时（≥1s/条）。异常区 = 墓碑行（`listTombstones()`），单条「删除」或勾选后「删除选中」（「全选」+「删除选中」等价于全部删除；连带标签与备注，不可撤销）。**两区每行的仓库名都是直链**（4.25.0 / D40 / issue #6）：`owner/repo` ⇒ `https://github.com/<owner>/<repo>` + `target="_blank" rel="noopener noreferrer"`（同页跳转会卸载窗口并打断正在跑的批量恢复），解析不出 ⇒ 纯文本、不猜地址；实现只有 `repoNameEl()` 一份。窗口打开不因直链发任何请求（名称取自本地缓存/备份，不做 ID 重解析）。
 - **变化简报**（`emitSyncReport`）：任何 `runFullSync` 路径收尾都弹；口径只有「取消 star / 新增 / 恢复」，**元数据刷新只进控制台**；无变化也弹「无变化（共 N 个 star）」（304 免额度早退路径同样弹）；**不判重**；每条外部取关**各弹一条带「恢复」按钮的通知**。
 - **通知栈**（`ui/notifications.ts`）：常挂 `document.body`（**不是** header 子节点），锚在**全局头部下方**（`div.header-wrapper.js-header-wrapper` 底边 + 8px，滚动/改窗口时 rAF 重算，头部滚出视口后回落视口顶部 8px）、新条目从底部追加、无条数上限、3s 自动消失、**悬停整个区域暂停计时**、带动作按钮的条目成功后原地划掉并重置 3s。**观感 = GitHub 自己的 `.flash`**（内联消息族）：`bgColor-*-muted` 浅色底 + `borderColor-*-muted` 1px 真描边 + 16px 细线 octicon 着 `fgColor-*`；**4.19.3 起这些颜色不再由本文件写死**，而在 `buildItem()` 里经 `resolveUiTheme()` 现场取（`theme.notice[kind]` + `theme.restingShadow` + `theme.btnShadow` + `theme.radiusMedium`），`KIND_ICON` 只留图标 path。尺度对齐本脚本既有 UI（`--borderRadius-medium`、`--shadow-resting-small`、`12px 16px` 内边距、按钮 14px / `6px 14px`）。**不要**用 Primer `Toast` 的 48px 满饱和图标条 + 三层悬浮投影（浮动 toast 族，与卡片/横幅语言不同族）。样式全内联（可出现在任意 github.com 页面，不依赖 Stars 视图注入的样式表）。**4.10.0 起容器入口带视口门**：`ensureContainer()` 在窄视口返回 `null`，`pushNotice` 交回**空句柄**并留一条 console —— 否则窄视口下从 TM 菜单触发一次同步就会把整座栈懒重建出来（与「窄视口完全惰性」冲突）。
 - **失败一律 `alert` 一行文字**（ADR 0003）：写失败、单条恢复失败、批量恢复的失败汇总都走 `alert`——3s 的通知承载不了「唯一可能造成数据丢失的事件」的反馈。
