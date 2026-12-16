@@ -53,7 +53,7 @@ const clone = value => value === undefined ? value : structuredClone(value);
 global.GM_getValue = (key, fallback) => store.has(key) ? clone(store.get(key)) : fallback;
 global.GM_setValue = (key, value) => { storageWrites.push(key); store.set(key, clone(value)); };
 global.localStorage = { getItem: key => mirror.get(key) ?? null, setItem: (key, value) => mirror.set(key, value), removeItem: key => mirror.delete(key) };
-const { targets: t, repositories: api, writes, queue, restore, sync, tombstone } = require('./.build/api.cjs');
+const { targets: t, repositories: api, writes, queue, restore, sync, tombstone, tombstoneCheck } = require('./.build/api.cjs');
 const API = 'https://api.github.com';
 let calls = [];
 let requestExpectations = [];
@@ -369,6 +369,215 @@ async function test(name, fn) {
     assert.equal(store.get('stars_notes_999')['12'], undefined);
     assert.equal(tombstone.removeTombstones(), 1);
     assert.deepEqual(Object.keys(store.get('stars_repo_cache')), ['14']);
+  });
+  await test('tombstone check: reachable repo re-stars, clears tombstone, refreshes name, keeps tags/notes', async () => {
+    store.set('github_pat', 'ghp_test');
+    store.set('stars_repo_cache', { 12: { name: 'dead/repo', tombstone: { at: clock - 3600000, status: 404 } } });
+    store.set('stars_tags_999', { 12: ['keep'] });
+    store.set('stars_notes_999', { 12: 'note' });
+    const done = mock([metadata('12', 'back/repo'), state(204, 'back/repo', { method: 'PUT' })]);
+    const result = await tombstoneCheck.checkTombstone({ repoId: '12', name: 'dead/repo' });
+    assert.equal(result.status, 'recovered');
+    assert.equal(result.name, 'back/repo');
+    const entry = store.get('stars_repo_cache')['12'];
+    assert.equal(entry.tombstone, undefined);
+    assert.equal(entry.name, 'back/repo');
+    assert.deepEqual(store.get('stars_tags_999')['12'], ['keep']);
+    assert.equal(store.get('stars_notes_999')['12'], 'note');
+    assert.deepEqual(calls.map((c) => c.init.method || 'GET'), ['GET', 'PUT']);
+    assert.equal(calls[1].url, `${API}/user/starred/back/repo`);
+    assert.ok(calls.every((c) => c.init.method !== 'DELETE'));
+    done();
+  });
+  await test('tombstone check: 404/410/451 stay abnormal and leave tombstone untouched', async () => {
+    for (const [status, steps] of [
+      [404, [metadata('12', '', { status: 404 }), { url: `${API}/repos/dead/repo`, status: 404 }]],
+      [410, [metadata('12', '', { status: 410 })]],
+      [451, [metadata('12', '', { status: 451 })]],
+    ]) {
+      reset();
+      store.set('github_pat', 'ghp_test');
+      const tomb = { at: clock - 1000, status };
+      store.set('stars_repo_cache', { 12: { name: 'dead/repo', tombstone: tomb } });
+      store.set('stars_tags_999', { 12: ['keep'] });
+      const done = mock(steps);
+      const result = await tombstoneCheck.checkTombstone({ repoId: '12', name: 'dead/repo' });
+      assert.equal(result.status, 'still-abnormal');
+      assert.equal(result.httpStatus, status);
+      assert.equal(result.stopBatch, undefined);
+      assert.deepEqual(store.get('stars_repo_cache')['12'].tombstone, tomb);
+      assert.deepEqual(store.get('stars_tags_999')['12'], ['keep']);
+      assert.ok(calls.every((c) => !c.init.method));
+      done();
+    }
+  });
+  await test('tombstone check: network / 401 / write failure / no credential / removed entry keep the tombstone', async () => {
+    store.set('github_pat', 'ghp_test');
+    store.set('stars_repo_cache', { 12: { name: 'dead/repo', tombstone: { at: clock - 1000, status: 404 } } });
+    const done = mock([metadata('12', '', { throw: true })]);
+    const net = await tombstoneCheck.checkTombstone({ repoId: '12', name: 'dead/repo' });
+    assert.equal(net.status, 'unknown');
+    assert.equal(net.httpStatus, 0);
+    assert.equal(net.stopBatch, undefined);
+    assert.ok(store.get('stars_repo_cache')['12'].tombstone);
+    done();
+
+    reset();
+    store.set('github_pat', 'ghp_test');
+    store.set('stars_repo_cache', { 12: { name: 'dead/repo', tombstone: { at: clock - 1000, status: 404 } } });
+    const done2 = mock([metadata('12', '', { status: 401 })]);
+    const auth = await tombstoneCheck.checkTombstone({ repoId: '12', name: 'dead/repo' });
+    assert.equal(auth.status, 'unknown');
+    assert.equal(auth.stopBatch, true);
+    assert.ok(store.get('stars_repo_cache')['12'].tombstone);
+    done2();
+
+    // 仓库可达但加星请求失败（403）⇒ 不得清墓碑（只清本地=本地有星、远端无星）。
+    reset();
+    store.set('github_pat', 'ghp_test');
+    store.set('stars_repo_cache', { 12: { name: 'dead/repo', tombstone: { at: clock - 1000, status: 404 } } });
+    const done3 = mock([metadata('12', 'back/repo'), state(403, 'back/repo', { method: 'PUT' })]);
+    const failed = await tombstoneCheck.checkTombstone({ repoId: '12', name: 'dead/repo' });
+    assert.equal(failed.status, 'unknown');
+    assert.equal(failed.httpStatus, 403);
+    assert.equal(failed.stopBatch, undefined);
+    assert.ok(store.get('stars_repo_cache')['12'].tombstone);
+    assert.equal(store.get('stars_repo_cache')['12'].name, 'dead/repo');
+    assert.deepEqual(calls.map((c) => c.init.method || 'GET'), ['GET', 'PUT']);
+    done3();
+
+    // 无 Token 且无登录会话 ⇒ 没有写能力，不在匿名状态下去探测/清墓碑。
+    reset();
+    store.set('stars_repo_cache', { 12: { name: 'dead/repo', tombstone: { at: clock - 1000, status: 404 } } });
+    const done4 = mock([]);
+    const noCred = await tombstoneCheck.checkTombstone({ repoId: '12', name: 'dead/repo' });
+    assert.equal(noCred.status, 'unknown');
+    assert.equal(noCred.stopBatch, true);
+    assert.ok(store.get('stars_repo_cache')['12'].tombstone);
+    assert.equal(calls.length, 0);
+    done4();
+
+    // 排队期间用户删除了异常条目 ⇒ beforeWrite 放弃加星（不发 PUT）。
+    reset();
+    store.set('github_pat', 'ghp_test');
+    store.set('stars_repo_cache', { 12: { name: 'dead/repo' } });
+    const done5 = mock([metadata('12', 'back/repo')]);
+    const gone = await tombstoneCheck.checkTombstone({ repoId: '12', name: 'dead/repo' });
+    assert.equal(gone.status, 'unknown');
+    assert.match(gone.message, /异常条目已不存在/);
+    assert.deepEqual(calls.map((c) => c.init.method || 'GET'), ['GET']);
+    done5();
+  });
+  await test('tombstone check batch: per-item progress, only recovered rows clear, stops on rate limit', async () => {
+    store.set('github_pat', 'ghp_test');
+    store.set('stars_repo_cache', {
+      12: { name: 'dead/one', tombstone: { at: clock - 1000, status: 404 } },
+      13: { name: 'dead/two', tombstone: { at: clock - 1000, status: 404 } },
+      14: { name: 'dead/three', tombstone: { at: clock - 1000, status: 404 } },
+    });
+    const progress = [];
+    const done = mock([
+      metadata('12', 'back/one'),
+      state(204, 'back/one', { method: 'PUT' }),
+      metadata('13', '', { status: 404 }), { url: `${API}/repos/dead/two`, status: 404 },
+      metadata('14', '', { status: 404 }), { url: `${API}/repos/dead/three`, status: 404 },
+    ]);
+    const summary = await tombstoneCheck.checkTombstones(
+      [
+        { repoId: '12', name: 'dead/one' },
+        { repoId: '13', name: 'dead/two' },
+        { repoId: '14', name: 'dead/three' },
+      ],
+      { onProgress: (doneCount, total, result) => progress.push([doneCount, total, result.status]) },
+    );
+    assert.deepEqual(progress, [[1, 3, 'recovered'], [2, 3, 'still-abnormal'], [3, 3, 'still-abnormal']]);
+    assert.equal(summary.recovered, 1);
+    assert.equal(summary.stillAbnormal, 2);
+    assert.equal(summary.unknown, 0);
+    assert.equal(store.get('stars_repo_cache')['12'].tombstone, undefined);
+    assert.ok(store.get('stars_repo_cache')['13'].tombstone);
+    assert.ok(store.get('stars_repo_cache')['14'].tombstone);
+    assert.equal(calls.filter((c) => c.init.method === 'PUT').length, 1);
+    done();
+
+    reset();
+    store.set('github_pat', 'ghp_test');
+    store.set('stars_repo_cache', {
+      12: { name: 'dead/one', tombstone: { at: clock - 1000, status: 404 } },
+      13: { name: 'dead/two', tombstone: { at: clock - 1000, status: 404 } },
+    });
+    const done2 = mock([metadata('12', '', { status: 403, headers: { 'x-ratelimit-remaining': '0' } })]);
+    const stopped = await tombstoneCheck.checkTombstones([
+      { repoId: '12', name: 'dead/one' },
+      { repoId: '13', name: 'dead/two' },
+    ]);
+    assert.equal(stopped.stopped, true);
+    assert.equal(stopped.results.length, 1);
+    assert.equal(stopped.results[0].stopBatch, true);
+    assert.ok(store.get('stars_repo_cache')['12'].tombstone);
+    assert.ok(store.get('stars_repo_cache')['13'].tombstone);
+    assert.equal(calls.length, 1);
+    done2();
+
+    // 两条都恢复：两次 PUT 之间仍受全局变异队列约束（开始时刻 ≥1000ms）。
+    reset();
+    store.set('github_pat', 'ghp_test');
+    store.set('stars_repo_cache', {
+      12: { name: 'dead/one', tombstone: { at: clock - 1000, status: 404 } },
+      13: { name: 'dead/two', tombstone: { at: clock - 1000, status: 404 } },
+    });
+    const done3 = mock([
+      metadata('12', 'back/one'), state(204, 'back/one', { method: 'PUT' }),
+      metadata('13', 'back/two'), state(204, 'back/two', { method: 'PUT' }),
+    ]);
+    const both = await tombstoneCheck.checkTombstones([
+      { repoId: '12', name: 'dead/one' },
+      { repoId: '13', name: 'dead/two' },
+    ]);
+    assert.equal(both.recovered, 2);
+    const puts = calls.filter((c) => c.init.method === 'PUT');
+    assert.equal(puts.length, 2);
+    assert.ok(puts[1].at - puts[0].at >= 1000);
+    done3();
+
+    reset();
+    const none = mock([]);
+    const canceled = await tombstoneCheck.checkTombstones(
+      [{ repoId: '12', name: 'dead/one' }],
+      { token: { cancelled: true } },
+    );
+    assert.equal(canceled.cancelled, true);
+    assert.equal(canceled.results.length, 0);
+    none();
+
+    // AbortSignal 预中止：整批不发请求
+    reset();
+    const pre = new AbortController();
+    pre.abort();
+    const none2 = mock([]);
+    const preCanceled = await tombstoneCheck.checkTombstones(
+      [{ repoId: '12', name: 'dead/one' }],
+      { signal: pre.signal },
+    );
+    assert.equal(preCanceled.cancelled, true);
+    assert.equal(preCanceled.results.length, 0);
+    none2();
+
+    // 请求在途时取消：立即返回、当前条目丢弃、不发 PUT、墓碑保留
+    reset();
+    store.set('github_pat', 'ghp_test');
+    store.set('stars_repo_cache', { 12: { name: 'dead/one', tombstone: { at: clock - 1000, status: 404 } } });
+    const live = new AbortController();
+    const done4 = mock([metadata('12', 'back/one', { check: () => { live.abort(); } })]);
+    const aborted = await tombstoneCheck.checkTombstones(
+      [{ repoId: '12', name: 'dead/one' }],
+      { signal: live.signal },
+    );
+    assert.equal(aborted.cancelled, true);
+    assert.equal(aborted.results.length, 0);
+    assert.ok(store.get('stars_repo_cache')['12'].tombstone);
+    assert.equal(calls.filter((c) => c.init.method === 'PUT').length, 0);
+    done4();
   });
   await test('mixed sync commits confirmed removals only for ordinary 403/network; 401 abandons all', async () => {
     for (const kind of ['403', 'network', '401']) {

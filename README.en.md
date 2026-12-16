@@ -42,7 +42,7 @@ It runs as a userscript (Tampermonkey / Violentmonkey) inside GitHub pages and i
 
 - The star button on each card stars/unstars in place, without leaving the page.
 - All write requests run serially with at least a 1-second gap (following GitHub's official best practices — no concurrency, no automatic retries).
-- After an unstar, tags and notes are **kept for 24 hours** (grace period). During that window you can restore from the TM menu item "♻️ 取消/异常的 Star 仓库"; repos that became unreachable (404/410/451) appear in the same window's abnormal section and can only be removed. Click a repo name in the window to open it in a new tab for a quick check. Restoring really calls the remote API, not just a local rollback.
+- After an unstar, tags and notes are **kept for 24 hours** (grace period). During that window you can restore from the TM menu item "♻️ 取消/异常的 Star 仓库"; repos that became unreachable (404/410/451) appear in the same window's abnormal section, where you can select them and press "检查选中" (or the per-row "检查") to re-check them through the API: reachable repos are **re-starred**, leave the abnormal section and return to normal cards, while still-unreachable or unrecoverable ones stay unchanged. You can also delete them (together with their tags and notes). During a check, "取消检查" ends it immediately (showing only results already obtained), and closing the window is equivalent to cancel without showing results. Click a repo name in the window to open it in a new tab for a quick check. Restoring really calls the remote API, not just a local rollback.
 - Clicking the button again while a request is queued cancels that operation (the request is never sent).
 
 ### Import / export
@@ -116,7 +116,8 @@ The token is stored only in local userscript storage and is never uploaded anywh
 | Sort | The Sort menu in the filter bar, with an ascending/descending toggle |
 | Jump to a page | The `N / M` in the pager, or the quick pager at the right of the title row |
 | Star / unstar | The star button on the card |
-| Restore a star removed in the last 24h / clean up abnormal repos | TM menu "♻️ 取消/异常的 Star 仓库" |
+| Restore a star removed in the last 24h / check and clean up abnormal repos | TM menu "♻️ 取消/异常的 Star 仓库" |
+| Re-check abnormal repos and restore their stars | "检查选中" in the abnormal section, or the per-row "检查" |
 | Inspect a restore / abnormal entry | Click the repo name in the restore window (opens in a new tab) |
 | Back up tags and notes | TM menu "📤 导出数据（标签/备注）" |
 | Restore a backup | TM menu "📥 导入数据（标签/备注）" |

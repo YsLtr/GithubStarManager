@@ -171,8 +171,15 @@ src/
                       只在「有 token + 有登录会话 + 两侧 id 都取到」时判定，其余一律 unknown（见 ADR 0007 / D25）
   mutationQueue.ts    全局串行变异队列（4.9.0）：间隔 ≥1000ms、排队中可撤销、失败不阻断后续
   api/repoTarget.ts   纯 ID/名称规范化和端点地址构造；存储与 DOM 投影可复用，不联网
-  api/repositories.ts ID 优先解析当前仓库名、星标核对与核对预算（4.19.0）；不读写存储、不建 UI
+  api/repositories.ts ID 优先解析当前仓库名、星标核对与核对预算（4.19.0）；`isGoneStatus()`（404/410/451）
+                     也在这份实现里（fullSync 与墓碑检查共用）；不读写存储、不建 UI
   restore.ts          恢复编排（4.9.0）：restoreOne / restoreMany（严格串行·可取消·不重试）/ pushRestoreNotice（同仓库通知去重）
+  tombstoneCheck.ts   异常（墓碑）仓库的手动检查（4.26.0）：checkTombstone / checkTombstones
+                      —— 走 `enqueueMutation` + `setStarState(wantStar=true)` **重新加星**；写成功才
+                      `clearRepoTombstone`（可刷新当前全名），404/410/451 或写入失败 ⇒ 保留墓碑；
+                      `beforeWrite` 确认墓碑仍在（用户排队期间删除则放弃写入）；401/限流/无凭证停住后续；
+                      **`AbortSignal` 取消立即返回**（不等待在途条目，队列中未发出的 `cancelQueued()`，
+                      已发出的请求结果丢弃、不写回本地；`beforeWrite` 也会拒绝已取消的写入）
   fullSync.ts         API 主模式同步：scanStarred 单遍条件扫描、波次并发、整表 diff、star 时间回填、进页 probe、runFullSync / registerSyncMenu / hasApiData
                      —— **同步状态单一真相（4.10.0）**：SyncState（idle/running/failed）+ getSyncState / subscribeSyncState / setSyncState
                      （都在模块内，唯一消费者是同文件的 mountSyncButton）；mountSyncButton 只是该状态的**唯一视图**
@@ -185,7 +192,8 @@ src/
                       唯一写入点 setTokenVerified（先确认身份再落库 token，见 ADR 0010）
     notes.ts          备注存储（saveNote 判空 = trim 后为空）
     pendingDelete.ts  待删除区（unstar 宽限期，含标签/备注/名字备份 + listRestorable/formatRemaining 供恢复窗口；4.17.0 新增 addPendingFromImport —— 导入路径专用，空不覆盖非空、非空整体替换、不重置 unstarredAt）
-    tombstone.ts      墓碑（4.22.0）：markRepoTombstone / clearRepoTombstone / listTombstones / removeTombstones（删除连带标签/备注）
+    tombstone.ts      墓碑（4.22.0）：markRepoTombstone / clearRepoTombstone（4.26.0 可传当前 fullName 一并刷新）/
+                      listTombstones / removeTombstones（删除连带标签/备注；手动检查的清墓碑路径**不得**用它）
     exportImport.ts   导入导出**纯逻辑**（4.7.0；**4.17.0**：导出 = tags/notes + 最小标识 repoNames、导入按「仓库在不在整表缓存里」逐仓库分派；
                       **4.23.0**：导出再加 `data.tombstones` / `data.grace` 两段可选载荷，导入原位重建）：buildExportPackage / validateExportPackage / applyImportPackage；不碰 DOM、不弹对话框
   ui/
@@ -206,7 +214,8 @@ src/
                       —— **4.19.3 起配色来自 `theme.ts`**：`KIND_ICON`（只有图标 path）与 `theme.notice[kind]`
                       （bg/border/fg 三个 tone）分家；`BTN_SHADOW`/`CARD_SHADOW` 常量已删（改 `theme.btnShadow`/`theme.restingShadow`）
     restoreMenu.ts    TM 菜单「♻️ 取消/异常的 Star 仓库」（4.9.0 起；4.22.0 拆两区）：已取消的可勾选/单条恢复 +
-                      进度/取消；异常（墓碑）只能单条或全部删除（连带标签/备注）
+                      进度/取消；异常（墓碑）可单条删除或勾选后「删除选中」（连带标签/备注），
+                      **4.26.0 起**每行另有「检查」、批量行有「检查选中」（与「删除选中」并立，共用勾选集）
                       （4.19.3 起全部配色取自 `theme.ts` 的 `resolveUiTheme()`）
                       —— **4.25.0（D40，issue #6）行内仓库名是直链**：`owner/repo` ⇒ 新标签页打开仓库，
                       不可解析（只剩数字 repoId）⇒ 纯文本；两个分区共用 `repoNameEl()`，链接色走 `theme.accentFg`。
@@ -682,7 +691,7 @@ ID 不可见、名称复用到不同 ID、或目标完全缺失时明确失败�
 
 - **恢复 = 真实远端写请求**：`restoreOne()` 走队列 → `setStarState(..., true)` → 成功才 `markRepoStarred()`（复原标签/备注）+ `syncCardAfterStarChange()`。**禁止只做本地回滚**（那会制造「本地有星、远端无星」，下一轮同步又判成外部取关）。
 - `restoreMany()` **逐条 await**（严格串行）、执行中**可取消**（只停后续，已发出的不回滚）、**不自动重试**、无数量阈值；限流或凭证失效停止后续。
-- TM 菜单「♻️ 取消/异常的 Star 仓库」（4.22.0 起两区）：已取消区 = 可勾选 + 一键「恢复选中」+ **每行一个 ☆ 恢复 按钮**；`confirm` 显示条数与预估耗时（≥1s/条）。异常区 = 墓碑行（`listTombstones()`），单条「删除」或勾选后「删除选中」（「全选」+「删除选中」等价于全部删除；连带标签与备注，不可撤销）。**两区每行的仓库名都是直链**（4.25.0 / D40 / issue #6）：`owner/repo` ⇒ `https://github.com/<owner>/<repo>` + `target="_blank" rel="noopener noreferrer"`（同页跳转会卸载窗口并打断正在跑的批量恢复），解析不出 ⇒ 纯文本、不猜地址；实现只有 `repoNameEl()` 一份。**只有高亮文字可点**：外层 `<span>` 是吃满剩余宽度的 flex 项（行对齐不变），`<a>` 在它里面按内联元素只包住文字 —— 给 `<a>` 加 `flex:1` 会让链接盒子撑开，名字右侧空白也跳转。窗口打开不因直链发任何请求（名称取自本地缓存/备份，不做 ID 重解析）。
+- TM 菜单「♻️ 取消/异常的 Star 仓库」（4.22.0 起两区）：已取消区 = 可勾选 + 一键「恢复选中」+ **每行一个 ☆ 恢复 按钮**；`confirm` 显示条数与预估耗时（≥1s/条）。异常区 = 墓碑行（`listTombstones()`），单条「检查」/「删除」或勾选后「检查选中」/「删除选中」（「全选」+「删除选中」等价于全部删除；删除连带标签与备注，不可撤销）。**「检查」与「删除」并立、共用同一勾选集**（4.26.0 / D41 / ADR 0018）：`tombstoneCheck.checkTombstones()` 逐条经全局变异队列调 `setStarState(wantStar=true)`（ID 优先解析，D34）；**加星成功才** `clearRepoTombstone(repoId, 当前全名)` 并移出行、`applyFilters({keepPage:true})`；404/410/451 或写入失败保持异常；网络/401/403/429/5xx 不改数据；401/限流/无凭证停住后续，批量先 `confirm`（显示条数与预估耗时）。**取消立即生效**：`checkTombstones` 接受 `AbortSignal`，`取消检查` 只 `abort()`，`checkTombstone` 立刻 resolve `cancelled`（不等待在途条目；队列中未发出的 `cancelQueued()`，已发出的结果丢弃、不再写回本地），`checkTombstones` 立即返回已获取结果。**检查批次运行中允许关闭**（`关闭`/×/Esc/遮罩统一走 `requestClose()`）：`closeDialog()` abort 所有进行中的检查并立即移除窗口，不显示 status、不弹 alert（已完成恢复的本地状态仍 `applyFilters`）；恢复批次仍禁用关闭。**检查不是只读**：它会把恢复可达的仓库重新加星（用户裁定：未删除=用户仍想 star；GitHub 在仓库不可访问时去掉的 star 必须补回）；`beforeWrite` 再确认墓碑仍在（用户排队期间删除则放弃写入）。**两区每行的仓库名都是直链**（4.25.0 / D40 / issue #6）：`owner/repo` ⇒ `https://github.com/<owner>/<repo>` + `target="_blank" rel="noopener noreferrer"`（同页跳转会卸载窗口并打断正在跑的批量恢复），解析不出 ⇒ 纯文本、不猜地址；实现只有 `repoNameEl()` 一份。**只有高亮文字可点**：外层 `<span>` 是吃满剩余宽度的 flex 项（行对齐不变），`<a>` 在它里面按内联元素只包住文字 —— 给 `<a>` 加 `flex:1` 会让链接盒子撑开，名字右侧空白也跳转。窗口打开不因直链发任何请求（名称取自本地缓存/备份，不做 ID 重解析）；只有点「检查」才发 API 请求。
 - **变化简报**（`emitSyncReport`）：任何 `runFullSync` 路径收尾都弹；口径只有「取消 star / 新增 / 恢复」，**元数据刷新只进控制台**；无变化也弹「无变化（共 N 个 star）」（304 免额度早退路径同样弹）；**不判重**；每条外部取关**各弹一条带「恢复」按钮的通知**。
 - **通知栈**（`ui/notifications.ts`）：常挂 `document.body`（**不是** header 子节点），锚在**全局头部下方**（`div.header-wrapper.js-header-wrapper` 底边 + 8px，滚动/改窗口时 rAF 重算，头部滚出视口后回落视口顶部 8px）、新条目从底部追加、无条数上限、3s 自动消失、**悬停整个区域暂停计时**、带动作按钮的条目成功后原地划掉并重置 3s。**观感 = GitHub 自己的 `.flash`**（内联消息族）：`bgColor-*-muted` 浅色底 + `borderColor-*-muted` 1px 真描边 + 16px 细线 octicon 着 `fgColor-*`；**4.19.3 起这些颜色不再由本文件写死**，而在 `buildItem()` 里经 `resolveUiTheme()` 现场取（`theme.notice[kind]` + `theme.restingShadow` + `theme.btnShadow` + `theme.radiusMedium`），`KIND_ICON` 只留图标 path。尺度对齐本脚本既有 UI（`--borderRadius-medium`、`--shadow-resting-small`、`12px 16px` 内边距、按钮 14px / `6px 14px`）。**不要**用 Primer `Toast` 的 48px 满饱和图标条 + 三层悬浮投影（浮动 toast 族，与卡片/横幅语言不同族）。样式全内联（可出现在任意 github.com 页面，不依赖 Stars 视图注入的样式表）。**4.10.0 起容器入口带视口门**：`ensureContainer()` 在窄视口返回 `null`，`pushNotice` 交回**空句柄**并留一条 console —— 否则窄视口下从 TM 菜单触发一次同步就会把整座栈懒重建出来（与「窄视口完全惰性」冲突）。
 - **失败一律 `alert` 一行文字**（ADR 0003）：写失败、单条恢复失败、批量恢复的失败汇总都走 `alert`——3s 的通知承载不了「唯一可能造成数据丢失的事件」的反馈。

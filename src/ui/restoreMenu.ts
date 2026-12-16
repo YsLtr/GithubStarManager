@@ -9,6 +9,10 @@
 // - **不自动重试**；
 // - 只列**仍在 24h 宽限期内**的条目（超期即删除标签/备注，不留墓碑行）；
 // - 每条显示**剩余时长**（列表按剩余时间升序，最该先处理的在前）。
+// - 异常的 Star（墓碑）除了删除，还可通过 API 手动**检查**是否恢复可达（4.26.0 / D41）：
+//   可达 ⇒ 通过全局变异队列**重新加星**，成功后才清墓碑并移出异常列表（恢复为正常卡）；
+//   404/410/451 或写入失败保持异常；网络/401/403/429/5xx 无法判定、不改本地数据。
+//   批量可勾选多条，与删除共用勾选集。
 // - 每行的仓库名是**直链**（issue #6）：`owner/repo` ⇒ 新标签页打开仓库页，供二次确定。
 //   必开新标签页 —— 同页跳转会把整个窗口（以及正在跑的批量恢复）一起带走；
 //   解析不出 `owner/repo`（旧条目只剩数字 repoId）时退回纯文本，不造必然 404 的链接。
@@ -25,10 +29,13 @@ import { applyFilters } from '../filters';
 import { estimateBatchSeconds, restoreMany, restoreOne, type RestoreOutcome } from '../restore';
 import { formatRemaining, listRestorable, type RestorableEntry } from '../storage/pendingDelete';
 import { listTombstones, removeTombstones, type TombstoneEntry } from '../storage/tombstone';
+import { checkTombstone, checkTombstones } from '../tombstoneCheck';
 import { pushNotice } from './notifications';
 import { borderCss, resolveUiTheme } from './theme';
 
 let keyHandler: ((e: KeyboardEvent) => void) | null = null;
+/** 当前打开的恢复窗口里，取消所有进行中的「检查」（关闭窗口时调用） */
+let activeCheckCancel: (() => void) | null = null;
 
 function closeDialog(): void {
   if (keyHandler) {
@@ -36,6 +43,9 @@ function closeDialog(): void {
     keyHandler = null;
   }
   document.querySelector('.gsm-restore-overlay')?.remove();
+  const cancel = activeCheckCancel;
+  activeCheckCancel = null;
+  cancel?.();
 }
 
 /**
@@ -98,7 +108,7 @@ function openRestoreDialog(): void {
   const hint = el(
     'div',
     { fontSize: '13px', color: theme.fgMuted },
-    '取消 star 的仓库：标签与备注保留 24 小时，期间可恢复。异常仓库：同步确认已无法访问（404/410/451），卡片显示为灰色，仍可筛选与编辑。点击仓库名可在新标签页打开仓库核对。',
+    '取消 star 的仓库：标签与备注保留 24 小时，期间可恢复。异常仓库：同步确认已无法访问（404/410/451），卡片显示为灰色，仍可筛选与编辑。可勾选异常仓库后点「检查选中」通过 API 复查：恢复可达的仓库会重新加星、移出异常列表并恢复正常卡片；仍不可达或无法恢复的保持原样。点击仓库名可在新标签页打开仓库核对。',
   );
 
   const status = el('div', { fontSize: '13px', color: theme.fgMuted, minHeight: '18px' });
@@ -150,16 +160,23 @@ function openRestoreDialog(): void {
 
   /** 当前窗口内还活着的行（repoId → 行状态） */
   const rows = new Map<string, { entry: RestorableEntry; box: HTMLElement }>();
-  /** 异常分区当前还活着的行（repoId → 行节点） */
-  const abnormalRows = new Map<string, HTMLElement>();
+  /** 异常分区当前还活着的行（repoId → 行状态与节点） */
+  const abnormalRows = new Map<string, { entry: TombstoneEntry; box: HTMLElement }>();
 
   let running = false;
   const cancelToken = { cancelled: false };
+  /** 批量检查的取消控制器（非 null = 检查批次正在运行，此时允许关闭窗口） */
+  let batchAbort: AbortController | null = null;
+  const activeCheckAborts = new Set<AbortController>();
+  activeCheckCancel = () => {
+    for (const controller of activeCheckAborts) controller.abort();
+  };
 
   /**
    * 两个分区**共用同一套骨架**（用户裁定，不允许两套平行实现）：标题 + 列表 + 一行
-   * 「全选 / 全不选 / 批量动作」+ 空态行 + 勾选集。差异只剩三处：标题、批量动作语义、
-   * 额外按钮（「取消执行」只属于可恢复分区）。**行视图不共用** —— 两侧字段本就不同
+   * 「全选 / 全不选 / 批量动作」+ 空态行 + 勾选集。差异只剩：标题、批量动作语义
+   * （异常分区另有可选的 `alt` 第二动作「检查选中」）、额外按钮（取消执行 / 取消检查）。
+   * **行视图不共用** —— 两侧字段本就不同
    * （剩余时长 vs HTTP 状态），抹平它没有收益。
    */
   interface Section {
@@ -173,6 +190,8 @@ function openRestoreDialog(): void {
     btnAll: HTMLButtonElement;
     btnNone: HTMLButtonElement;
     btnRun: HTMLButtonElement;
+    /** 可选的第二个批量动作（与批量按钮并立、共用勾选集） */
+    btnAlt?: HTMLButtonElement;
     refresh: () => void;
   }
   const sections: Section[] = [];
@@ -199,6 +218,14 @@ function openRestoreDialog(): void {
     /** 批量按钮的样式：恢复=主按钮，删除=危险（红色） */
     variant?: 'primary' | 'danger';
     run: (ids: string[]) => void;
+    /** 与主批量按钮并立的第二个动作（异常分区的「检查选中」） */
+    alt?: {
+      /** 无选中时的按钮文字 */
+      label: string;
+      /** 有选中时的按钮文字 */
+      labelWithCount: (n: number) => string;
+      run: (ids: string[]) => void;
+    };
     live: () => string[];
     extra?: HTMLButtonElement[];
   }): Section {
@@ -214,9 +241,11 @@ function openRestoreDialog(): void {
     const btnNone = el('button', btnPlain, '全不选') as HTMLButtonElement;
     const runStyle = o.variant === 'primary' ? btnPrimary : o.variant === 'danger' ? btnDanger : btnPlain;
     const btnRun = el('button', runStyle, o.runLabel) as HTMLButtonElement;
+    const btnAlt = o.alt ? (el('button', btnPlain, o.alt.label) as HTMLButtonElement) : undefined;
     btnAll.type = 'button';
     btnNone.type = 'button';
     btnRun.type = 'button';
+    if (btnAlt) btnAlt.type = 'button';
 
     const setAll = (on: boolean): void => {
       if (running) return;
@@ -233,21 +262,33 @@ function openRestoreDialog(): void {
       const ids = [...checked].filter((id) => live.includes(id));
       if (ids.length > 0) o.run(ids);
     });
+    btnAlt?.addEventListener('click', () => {
+      if (running) return;
+      const live = o.live();
+      const ids = [...checked].filter((id) => live.includes(id));
+      if (ids.length > 0) o.alt?.run(ids);
+    });
 
     const refresh = (): void => {
       const n = checked.size;
       btnRun.textContent = n > 0 ? o.runLabelWithCount(n) : o.runLabel;
       btnRun.disabled = running || n === 0;
+      if (btnAlt && o.alt) {
+        btnAlt.textContent = n > 0 ? o.alt.labelWithCount(n) : o.alt.label;
+        btnAlt.disabled = running || n === 0;
+      }
       // 「全选 / 全不选」始终可见（用户裁定）：空分区下方也保留按钮位置，
       // 不做 hide —— 按钮忽隐忽现比一直可见更让人怀疑是不是坏了。
       for (const b of [btnAll, btnNone]) b.disabled = running;
-      for (const b of [btnAll, btnNone, btnRun]) b.style.opacity = b.disabled ? '0.6' : '';
+      for (const b of [btnAll, btnNone, btnRun, ...(btnAlt ? [btnAlt] : [])]) {
+        b.style.opacity = b.disabled ? '0.6' : '';
+      }
     };
 
-    actions.append(btnAll, btnNone, btnRun, ...(o.extra || []));
+    actions.append(btnAll, btnNone, ...(btnAlt ? [btnAlt] : []), btnRun, ...(o.extra || []));
     const section: Section = {
       titleEl, list, actions, checked, emptyText: o.emptyText,
-      live: o.live, btnAll, btnNone, btnRun, refresh,
+      live: o.live, btnAll, btnNone, btnRun, ...(btnAlt ? { btnAlt } : {}), refresh,
     };
     sections.push(section);
     return section;
@@ -256,6 +297,9 @@ function openRestoreDialog(): void {
   const btnStop = el('button', btnPlain, '取消执行') as HTMLButtonElement;
   btnStop.type = 'button';
   btnStop.hidden = true;
+  const btnCheckStop = el('button', btnPlain, '取消检查') as HTMLButtonElement;
+  btnCheckStop.type = 'button';
+  btnCheckStop.hidden = true;
 
   const btnClose = el('button', btnPlain, '关闭') as HTMLButtonElement;
   btnClose.type = 'button';
@@ -275,7 +319,7 @@ function openRestoreDialog(): void {
   (close as HTMLButtonElement).setAttribute('aria-label', '关闭');
   // 执行中禁用关闭：否则窗口一关，「取消执行」按钮就跟着没了，而后续条目仍在发（ADR 0003）
   close.addEventListener('click', () => {
-    if (!running) closeDialog();
+    requestClose();
   });
 
   const restorable = makeSection({
@@ -295,7 +339,13 @@ function openRestoreDialog(): void {
     runLabelWithCount: (n) => `删除选中（${n}）`,
     variant: 'danger',
     run: (ids) => runDelete(ids),
+    alt: {
+      label: '检查选中',
+      labelWithCount: (n) => `检查选中（${n}）`,
+      run: (ids) => runCheck(ids),
+    },
     live: () => [...abnormalRows.keys()],
+    extra: [btnCheckStop],
   });
 
   const list = restorable.list;
@@ -305,7 +355,9 @@ function openRestoreDialog(): void {
 
   function refreshButtons(): void {
     for (const s of sections) s.refresh();
-    btnClose.disabled = running;
+    // 恢复批次执行中仍禁用关闭（取消按钮会跟着窗口消失）；检查批次允许关闭，
+    // 关闭 = 取消并直接关窗（不显示结果）。
+    btnClose.disabled = running && !batchAbort;
   }
 
   function removeRow(repoId: string): void {
@@ -419,14 +471,14 @@ function openRestoreDialog(): void {
   }
 
   function removeAbnormalRow(repoId: string): void {
-    abnormalRows.get(repoId)?.remove();
+    abnormalRows.get(repoId)?.box.remove();
     abnormalRows.delete(repoId);
     abnormalChecked.delete(repoId);
     syncEmpty(abnormal, abnormalRows.size === 0);
     refreshButtons();
   }
 
-  /** 异常分区的一行：可勾选（批量删除用）＋单行删除。仓库已不可访问，没有恢复动作。 */
+  /** 异常分区的一行：可勾选（批量检查 / 批量删除用）＋单行检查 / 单行删除。 */
   function bindAbnormalRow(entry: TombstoneEntry): void {
     const row = el('div', {
       display: 'flex',
@@ -474,8 +526,47 @@ function openRestoreDialog(): void {
       }
     });
 
-    row.append(cb, name, extra, del);
-    abnormalRows.set(entry.repoId, row);
+    const check = el('button', {
+      ...btnPlain,
+      fontSize: '13px',
+      padding: '3px 10px',
+      flex: '0 0 auto',
+    }, '检查');
+    (check as HTMLButtonElement).type = 'button';
+    check.addEventListener('click', () => {
+      if (running) return;
+      (check as HTMLButtonElement).disabled = true;
+      status.textContent = `正在检查 ${entry.name}…`;
+      const abort = new AbortController();
+      activeCheckAborts.add(abort);
+      void checkTombstone({ repoId: entry.repoId, name: entry.name }, { signal: abort.signal })
+        .then((r) => {
+          if (r.cancelled) {
+            if (overlay.isConnected) (check as HTMLButtonElement).disabled = false;
+            return;
+          }
+          if (r.status === 'recovered') {
+            if (overlay.isConnected) status.textContent = `✓ ${r.name} 已恢复访问并重新加星，已从异常列表移除`;
+            removeAbnormalRow(entry.repoId);
+            applyFilters({ keepPage: true });
+          } else if (overlay.isConnected) {
+            status.textContent = `${r.status === 'still-abnormal' ? '✗' : '？'} ${entry.name}：${r.message}`;
+            (check as HTMLButtonElement).disabled = false;
+            if (r.status === 'unknown') {
+              window.alert(`检查失败：${entry.name} —— ${r.message}`);
+            }
+          }
+        })
+        .catch((err: unknown) => {
+          if (!overlay.isConnected) return;
+          status.textContent = `✗ ${entry.name}：${err instanceof Error ? err.message : String(err)}`;
+          (check as HTMLButtonElement).disabled = false;
+        })
+        .finally(() => activeCheckAborts.delete(abort));
+    });
+
+    row.append(cb, name, extra, check, del);
+    abnormalRows.set(entry.repoId, { entry, box: row });
     abnormalList.appendChild(row);
   }
 
@@ -495,6 +586,90 @@ function openRestoreDialog(): void {
     for (const id of live) removeAbnormalRow(id);
     status.textContent = `已删除 ${removed} 个异常仓库。`;
     applyFilters({ keepPage: true });
+  }
+
+  /**
+   * 批量检查异常仓库：API 复查仓库是否恢复可达；恢复的**重新加星**（全局串行队列，≥1s/条），
+   * 加星成功后才移出异常列表。仍不可访问 / 无法恢复的保持原样。
+   * 取消立即结束：返回已获取的结果，后续条目不再执行（当前条目若尚未写星也会被撤销）；
+   * 遇 401 / 限流 / 无凭证时提前停止后续。
+   */
+  function runCheck(ids: string[]): void {
+    const targets = ids
+      .map((id) => abnormalRows.get(id)?.entry)
+      .filter((e): e is TombstoneEntry => !!e);
+    if (targets.length === 0) return;
+    const seconds = estimateBatchSeconds(targets.length);
+    const ok = window.confirm(
+      `将检查选中的 ${targets.length} 个异常仓库，并把恢复可达的重新加星。\n\n` +
+        `· 逐个执行，每次间隔至少 1 秒，预计约 ${seconds} 秒完成；\n` +
+        `· 仍不可访问或无法恢复的保持异常；\n` +
+        `· 执行中可以点「取消检查」立即结束，只显示已获取的结果（当前尚未发出的操作会被撤销）；\n` +
+        `· 点「关闭」等同取消，但不再显示结果。\n\n确定开始吗？`
+    );
+    if (!ok) return;
+    const abort = new AbortController();
+    batchAbort = abort;
+    activeCheckAborts.add(abort);
+    running = true;
+    btnCheckStop.hidden = false;
+    refreshButtons();
+    status.textContent = `0/${targets.length} 开始检查…`;
+    const finish = (): void => {
+      if (batchAbort === abort) batchAbort = null;
+      activeCheckAborts.delete(abort);
+      running = false;
+      btnCheckStop.hidden = true;
+      refreshButtons();
+    };
+    void checkTombstones(targets, {
+      signal: abort.signal,
+      onProgress: (done, total, result) => {
+        if (result.status === 'recovered') {
+          status.textContent = `${done}/${total} ✓ ${result.name} 已恢复访问并重新加星`;
+          removeAbnormalRow(result.repoId);
+        } else if (result.status === 'still-abnormal') {
+          status.textContent = `${done}/${total} · ${result.name} 仍不可访问（HTTP ${result.httpStatus}）`;
+        } else {
+          status.textContent = `${done}/${total} ？ ${result.name}：${result.message}`;
+        }
+      },
+    }).then((summary) => {
+      finish();
+      if (summary.recovered > 0) applyFilters({ keepPage: true });
+      // 关闭窗口等同于取消：不显示任何结果（已完成恢复的本地状态照常落盘）
+      if (!overlay.isConnected) return;
+      const stoppedText = summary.cancelled
+        ? '（已取消，部分未检查）'
+        : summary.stopped
+          ? '（提前停止，部分未检查）'
+          : '';
+      status.textContent = `检查完成：已恢复并加星 ${summary.recovered} 个，仍异常 ${summary.stillAbnormal} 个，无法判定 ${summary.unknown} 个${stoppedText}`;
+      if (summary.unknown > 0) {
+        const lines = summary.results
+          .filter((r) => r.status === 'unknown')
+          .map((r) => `· ${r.name}：${r.message}`)
+          .join('\n');
+        window.alert(
+          `检查完成：已恢复并加星 ${summary.recovered} 个，仍异常 ${summary.stillAbnormal} 个${stoppedText}\n\n无法判定 ${summary.unknown} 个：\n${lines}`
+        );
+      }
+    }).catch((err: unknown) => {
+      finish();
+      if (!overlay.isConnected) {
+        console.warn('[github-star-manager] 异常仓库检查失败（窗口已关闭）：', err);
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      status.textContent = `检查失败：${message}`;
+      console.warn('[github-star-manager] 异常仓库检查失败：', err);
+    });
+  }
+
+  /** 关闭窗口：恢复批次执行中仍不允许；检查批次执行中 = 取消并直接关窗（不显示结果）。 */
+  function requestClose(): void {
+    if (running && !batchAbort) return;
+    closeDialog();
   }
 
   /** 批量恢复：严格串行、可取消、失败不自动重试（ADR 0003）。 */
@@ -543,10 +718,15 @@ function openRestoreDialog(): void {
     });
   }
 
-  (btnClose as HTMLButtonElement).addEventListener('click', () => closeDialog());
+  (btnClose as HTMLButtonElement).addEventListener('click', () => requestClose());
   (btnStop as HTMLButtonElement).addEventListener('click', () => {
     cancelToken.cancelled = true;
     status.textContent = '正在停止…（已发出的请求不会回滚）';
+  });
+  (btnCheckStop as HTMLButtonElement).addEventListener('click', () => {
+    if (!batchAbort) return;
+    batchAbort.abort();
+    status.textContent = '已取消，正在返回已获取的结果…';
   });
   const closeRow = el('div', actionRowStyle);
   closeRow.append(btnClose);
@@ -559,13 +739,13 @@ function openRestoreDialog(): void {
   overlay.appendChild(box);
 
   overlay.addEventListener('mousedown', (e) => {
-    if (e.target === overlay && !running) closeDialog();
+    if (e.target === overlay) requestClose();
   });
 
   document.body.appendChild(overlay);
 
   keyHandler = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && !running) closeDialog();
+    if (e.key === 'Escape') requestClose();
   };
   window.addEventListener('keydown', keyHandler);
 

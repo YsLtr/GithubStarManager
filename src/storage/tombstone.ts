@@ -31,12 +31,18 @@ export function markRepoTombstone(repoId: string, status: number): boolean {
   return true;
 }
 
-/** 仓库重新可达时清墓碑（fullSync 交集分支调用）；不在墓碑上 ⇒ false */
-export function clearRepoTombstone(repoId: string): boolean {
+/**
+ * 仓库重新可达时清墓碑（fullSync 交集分支 / 恢复窗口的手动检查调用）；不在墓碑上 ⇒ false。
+ *
+ * `fullName` 可选：手动检查用 API 的 ID 解析结果把旧名称一并刷新（仓库可能改过名，
+ * 旧名称本身就是 404 的来源）。只在该条目确实有墓碑时才写盘。
+ */
+export function clearRepoTombstone(repoId: string, fullName?: string): boolean {
   const cache = loadRepoCache();
   const entry = cache[repoId];
   if (!entry?.tombstone) return false;
   delete entry.tombstone;
+  if (fullName && entry.name !== fullName) entry.name = fullName;
   saveRepoCache(cache);
   return true;
 }

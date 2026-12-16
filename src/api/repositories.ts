@@ -53,6 +53,15 @@ async function apiRead(url: string, token: string, options: ReadOptions): Promis
   }
 }
 
+/**
+ * 仓库本身「不可访问」的判定（4.22.0 墓碑）：404 已删除/无权访问、410 已永久移除、
+ * 451 因法律原因不可用。只认这三个明确状态；403 / 网络 / 限流一律「无法判定」——
+ * 不能把一时抖动写成墓碑，也不能据此清墓碑。
+ */
+export function isGoneStatus(status: number): boolean {
+  return status === 404 || status === 410 || status === 451;
+}
+
 function failure(resp: Response, text: string): TargetFailure {
   if (resp.status === 401) return { ok: false, reason: 'unauthorized', status: 401 };
   if (resp.status === 404) return { ok: false, reason: 'not-found', status: 404 };

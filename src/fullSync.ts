@@ -44,7 +44,7 @@ import { currentGeneration, ifCurrent } from './lifecycle';
 import { isDesktop } from './utils';
 import { mountAccountGuard } from './ui/accountBanner';
 import { numericRepoId, repoFullName, repoTarget } from './api/repoTarget';
-import { collectStarredChecks } from './api/repositories';
+import { collectStarredChecks, isGoneStatus } from './api/repositories';
 
 interface RemoteStar {
   repoId: string;
@@ -73,13 +73,6 @@ const RATE_FLOOR = 10;
 /** ETag 快筛冷却：进页/frame 重渲染风暴下最多 60s 探一次 */
 const PROBE_COOLDOWN_MS = 60_000;
 /** 整表 TTL 兜底：ETag 只代表首页，中部变化可能长期 304 → 超时强制整表 */
-/** 仓库本身「不可访问」的判定（4.22.0 墓碑）：404 已删除/无权访问、410 已永久移除、451 因法律原因不可用。
- * 只认这三个明确状态；403 / 网络 / 限流一律「本轮不动」—— 不能把一时抖动写成墓碑。
- * 已知歧义：classic token 无 repo scope 时私有仓库也是 404，会落成墓碑（比误判 unstar 更保守：
- * 元数据与标签都留在缓存里，仓库重新可达时下一次同步自动清墓碑）。 */
-function isGoneStatus(status: number): boolean {
-  return status === 404 || status === 410 || status === 451;
-}
 const FULL_SYNC_TTL_MS = 48 * 60 * 60 * 1000;
 let syncing = false;
 let lastProbeAt = 0;
@@ -1056,5 +1049,4 @@ async function probeAndSync(): Promise<void> {
   lastProbeAt = Date.now();
   await runFullSync('auto');
 }
-
 

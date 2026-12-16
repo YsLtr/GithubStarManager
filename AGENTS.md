@@ -1,12 +1,28 @@
 # GithubStarManager — Agent Handoff
 
 > **权威分工（本文件不重复它们的内容）**
-> 架构 / 模块职责 / 数据流 / 存储模型 → **`DEVELOPER.md`**；历史过程 → **`git log`**；决策全文与依据 → **`docs/adr/0001`–`0017`**；实施计划与逐条验证 → **`docs/plans/`**（历史在 `archive/2026/`）；可复用的验证数字 / A/B 反证 → gbrain `people/me`。
+> 架构 / 模块职责 / 数据流 / 存储模型 → **`DEVELOPER.md`**；历史过程 → **`git log`**；决策全文与依据 → **`docs/adr/0001`–`0018`**；实施计划与逐条验证 → **`docs/plans/`**（历史在 `archive/2026/`）；可复用的验证数字 / A/B 反证 → gbrain `people/me`。
 > 本文件只留四样：**下一轮交接、当前状态、仍生效的硬口径、调试要点与下一步**。
 
 ---
 
-## 本轮交接：4.25.0 —— 恢复窗口仓库名直链（issue #6）
+## 本轮交接：4.26.0 —— 异常仓库手动检查（可达即重新加星）
+
+交接时间：**2026-12-16 10:25 +0800**；分支 `master`。
+
+- **问题**：墓碑（D38）只记录**同步那一刻**的 404/410/451，而整表同步为了省额度对已在墓碑上的条目**不再探测**（`fullSync.ts` 的 suspects 排除 `tombstone`）。仓库之后恢复可达时，恢复窗口的异常分区只有「删除」，用户没有复查入口（用户直接追加的要求）。
+- **改动**（新 `src/tombstoneCheck.ts`）：`checkTombstone()` / `checkTombstones()` 经**全局变异队列**调 `setStarState(getToken(), repoTarget(id, name), true)`（D34：数字 ID 优先解析；写通道静默分派，ADR 0006）。**加星成功（`outcome.ok`）才** `clearRepoTombstone(repoId, 当前 fullName)`（顺带刷新改名后的全名）；**404 / 410 / 451 ⇒ 墓碑原样保留**（`at`/`status` 不改，不发写请求）；网络 / 401 / 403 / 429 / 5xx / 写入失败 ⇒ 保留墓碑、**不改本地数据**；401 经 `notifyTokenIssue` 上报，401、限流、无可用凭证让整批停住后续。`beforeWrite` 再确认墓碑仍在（用户排队期间删除则放弃写入）。检查不再只是只读。
+- **为何必须重新加星（用户裁定）**：异常区里的仓库**仍在列表里** = 用户没有删除 = 用户仍想 star；仓库不可访问期间 GitHub 会自动去掉 star，这不是用户主动取消。只清墓碑会造出「本地有星、远端无星」，违反 D6/D7「恢复必须打远端」。确实不想要的仓库用「删除」（纯本地、不加星）。
+- **API/队列细节**：`isGoneStatus()` 上移到 `src/api/repositories.ts`（fullSync 与检查共用一份）；**不再给 `ReadOptions` 加检查专用特例**（先前的 `minRemaining: 0` 已随「检查必须能写」撤回，额度不足按写路径既有规则保留墓碑）。`setStarState` 的解析阶段就是可达性检查，所以没有额外存在性 GET；加星走 `enqueueMutation()`（与卡片星按钮/恢复共用队列，相邻写 ≥1s）。
+- **UI**（`src/ui/restoreMenu.ts`）：`makeSection()` 加可选 `alt` 批量动作 ⇒ 异常分区按钮行变成「全选 / 全不选 / **检查选中** / 删除选中 / 取消检查」，**检查选中紧挨删除选中左侧**；每行加「检查」（在「删除」左侧），与删除共用同一勾选集。批量检查先 `confirm`（条数 + ≥1s/条预估耗时）；**取消立即生效**：`checkTombstones` 接受 `AbortSignal`，`取消检查` 只 `abort()`，`checkTombstone` 立刻返回 `cancelled` 并丢弃当前条目（在队列里则 `cancelQueued()`，不发写；已发出的请求不回滚、结果不再写回本地），`checkTombstones` 立即返回已获取结果。**检查批次运行中允许关闭**（`关闭`/×/Esc/遮罩统一走 `requestClose()`）：`closeDialog()` abort 所有进行中的检查并立即移除窗口，不显示 status、不弹 alert（已完成恢复的本地状态仍 `applyFilters`）；恢复批次仍禁用关闭。
+- **验证**：`npm run check` 绿、dist **249.21 kB**、`@grant` 恰 5 项；`npm run test:api` **41 通过**（新增 4 组：可达 GET+PUT 加星并清墓碑+刷新名称+保留标签/备注、404/410/451 不发写、网络/401/写入 403/无凭证/排队期间被删均保留墓碑、批量只对恢复项发一次 PUT 且限流停住、两条都恢复时两次 PUT 间隔 ≥1s、`AbortSignal` 预中止/在途中止立即返回 cancelled 且不发 PUT）；`npm run test:exportimport` **183 通过**。
+- **回归守卫**：`tests/diag/assert-tombstone-check.js`（复用 `gen-tombstone-harness.cjs`，账号 997，测试内补 `github_pat` 走 REST 写路径并等自动同步的 2s 定时器空跑）：批量按钮并立且相邻、勾选 2+5 后 `GET /repositories/2 → PUT /user/starred/owner2/repo2 → GET /repositories/5`（`methods=[GET,PUT,GET]`）、只把 id=2 移出并清墓碑、网格 `id=2` 不再是灰卡、id=5（410）与未勾选 id=7 保留；单行检查把 5 改成 200 后重新加星并清墓碑、7（451）报告仍无法访问且按钮可再点；confirm 取消 ⇒ 零请求且墓碑不动；原有单条删除（连带标签/备注）与已取消分区的单条恢复仍正常（`delete7=true`、`restore9=true`）；挂起请求时点「取消检查」⇒ 立即显示 `（已取消，部分未检查）`、不等待、不产生 PUT；挂起请求时点「关闭」⇒ 立即关窗、挂起请求释放后不发 PUT、不弹结果（`cancelImmediate=true`、`closeDuringCheck=true`）。结果 `errors: []`。
+- **边界**：夹具是 `file://`，**未在真实 GitHub 页面复验**；无 Token 且无登录会话 ⇒ `no-credential`，整批停止、保留墓碑（不能加星就不谎报恢复）；classic 无 `repo` scope 时私有仓库仍是 404（与同步同源）；不自动定时复查；**取消/关闭不等待在途请求**——已发出的写可能仍在 GitHub 完成，但其结果被丢弃、本地墓碑等下一轮同步收口；队列中未发出的条目撤销；关闭后不显示结果、不弹 alert。
+- 决策全文：`docs/adr/0018-tombstone-manual-check.md`（D41）；实施与逐条验证：`docs/plans/2026-12-16-tombstone-manual-check.md`。
+
+---
+
+## 上一轮交接：4.25.0 —— 恢复窗口仓库名直链（issue #6）
 
 交接时间：**2026-12-15 17:25 +0800**（含 17:17 的点击范围修正）；分支 `master`。
 
@@ -151,9 +167,9 @@
 
 ## 当前状态
 
-版本 **4.25.0**（`package.json` 是单一版本源，`vite.config.ts` 读它写脚本头）。
+版本 **4.26.0**（`package.json` 是单一版本源，`vite.config.ts` 读它写脚本头）。
 
-本轮落点 = 4.25.0（恢复窗口仓库名直链，issue #6）。版本演进与每轮改了什么查 `git log`，决策依据查 `docs/adr/`。
+本轮落点 = 4.26.0（异常仓库手动检查，`docs/adr/0018`）。版本演进与每轮改了什么查 `git log`，决策依据查 `docs/adr/`。
 唯一需要跨版本记住的四条实测结论：
 - **主题 token**：GitHub 的 `--color-*` 一代已整体改名（`--bgColor-*` / `--fgColor-*` / `--borderColor-*`）；真机暗色页实测旧名在 `:root` 上**全为空**。内联 UI 一律走 `ui/theme.ts` 的 `resolveUiTheme()`，**不写死颜色**（`scripts/verify-theme-tokens.cjs` 把关）。
 - **事件在节点离场后不可用**：移除聚焦元素**会**派发 `blur`，但目标要么已在文档外（`blur`/`focusout` 都传播不到 `document`），要么——**4.20.1 实测，三次一致**——派发发生在**摘除之前**：那一刻 `isConnected` 仍是 `true`、`parentNode` 还在、`document.contains()` 也 true。两个后果都要记住：① 任何「靠 document 上的收尾事件兜住被删节点」的写法都会挂死 ⇒ 要挂在**捕获相位** `blur` 上，或者干脆别删（D36 的做法）；② **`isConnected` 挡不住「脚本重绘摘掉编辑器」** ⇒ 想区分「用户失焦」与「重绘副作用」只能靠发起方标志（`src/inlineEdit.ts` 的 `suppressInlineCommit()`）。
@@ -194,11 +210,13 @@
 - **D36 · 编辑会话期间挂起重绘**（4.20.0；4.20.1 补第四条，取代 D12 与 D12 补）：卡片里存在未提交的编辑会话（`.stars-card-notes-edit` / `.stars-tag-input`，判据只在 `src/inlineEdit.ts` 的 `hasInlineEditor()`）⇒ **整条 `applyFilters` 挂起**（不碰任何 DOM，避免「控件刷了、网格没换」的半应用态），编辑结束后补跑一次。**不做**抢救式提交、**不做**快照重开。三条不可动的形状：① **结束信号挂在 document 捕获相位的 `blur`**（不是 `focusout`）—— 提交处理器就地摘节点，摘掉后 `focusout` 目标已在文档外、传播不到 document，靠它收尾会让挂起永久挂死；另配 `keyup` 与 `pointerup`/窗口失焦。② **重绘期间网格不得出现空态**：`renderBrowsePage` 是唯一拆建点，必须分片建好再一次 `replaceChildren`。③ **页码保持**：重绘不改变筛选条件时调用方必须显式传 `applyFilters({ keepPage: true })`（遗漏的表现 = 在第 N 页操作后回第 1 页）；筛选/排序条件变更**不传**，回第 1 页属预期；越界由 `renderBrowsePage` 夹取。挂起槽单例、合并规则「任一方要求回第 1 页则以它为准」。**新增直调 `renderBrowsePage` 的入口必须先确认自己不可能发生在编辑会话期间**；他人页走 `renderBrowsePageDeferred`。销毁路径（`viewTeardown` / `exitOtherStarsView`）必须 `cancelDeferredApply()` 并 `commitInlineEditors()`。唯一例外是**外部取关**：卡片将转只读，草稿改由 `mergeDraftIntoGraceBackup()` 并入宽限期备份，编辑器的 `isConnected` 守卫保证落盘不写进活区。④ **脚本自己发起的重绘不算用户提交**（4.20.1）：Chromium 在**摘除之前**就派发 blur（`isConnected` 仍为 true），所以 `ui/notes.ts` / `ui/tagFilter.ts` / `readonly.ts` 清空容器处必须包 `suppressInlineCommit()`，否则草稿写回活区、且 `commit` 里的 `renderNotes()` 会把编辑监听重新绑上 ⇒ 只读卡片又能点开编辑框。`commitInlineEditors()` 相反，**不做**抑制。第三条的完整判据是一张表（哪种重绘传 `keepPage`），见 `DEVELOPER.md` §7 —— 4.20.0 起不再有「前件包含排序、后句又排除排序」的自相矛盾。
 - **D37 · 编辑器的 DOM 收尾排到「按下到松开」之后**（4.21.0，全文 `docs/adr/0014`）：编辑器提交时**落盘同步**（这一击可能导航走），但**改 DOM 的收尾**（拆编辑框 / 重画本卡区域 / `applyFilters`）必须走 `inlineEdit.finishInlineEdit()` —— 按着指针就排到 `pointerup` 之后的一拍，没按着就立即执行。判据 `isPressInFlight()` **只有一份实现**在 `src/inlineEdit.ts`（`pointerdown` / `pointerup` / `pointercancel` / 窗口 `blur` 四信号），任何模块都**不许**再自己记「指针按着」的标志。原因：`click` 派发给「mousedown 与 mouseup 目标的最近公共祖先」，在 blur 里同步重画会让按下的节点在松手前离场 ⇒ Chrome **连 click 都不派发**（夹具实录里一条 click 都没有），用户那一下点击静默失效。四条不可动的形状：① 监听只在**编辑框被创建时** `armPressTracking()`（D18：窄视口一行都不碰），两个回滚点（`viewTeardown` / `exitOtherStarsView`）调 `disarmPressTracking()`，它**必须连状态与队列一起复位**（留一个 `true` 会让此后每次重绘都判成「用户还按着」而永不兑现）；② 收尾跑完发 `onInlineEditSettled` —— 挂起重绘可能正等「页面上没有编辑器」，推迟收尾后不会再有 blur/keyup 来敲门；③ 收尾里先查容器 `isConnected`（视图可能已被拆掉）；④ **新增卡片内联编辑器**必须同样 `armPressTracking()` + `finishInlineEdit()`，否则它会把用户的下一击吃掉（与 D36 第 3 条残余同一件事）。
 
-- **D38 · 墓碑（仓库不可访问）**（4.22.0，全文 `docs/adr/0015`）：同步发现「本地有、远端星标列表无」的条目时，**必须先探测仓库本身**再决定去向。仓库可达（200）⇒ 手动取消 star，走既有 24h 宽限期（`applyExternalUnstar`）；**404 / 410 / 451** ⇒ 墓碑：条目**留在** `stars_repo_cache` 并写 `tombstone: { at, status }`，**标签/备注留在活区**（仍可筛选、可编辑、随导出）；其余状态（网络/403/限流）⇒ 本轮不动，**绝不**把不确定当墓碑。四条不可动的形状：① 已在墓碑上的条目**不重复探测**（它本就不在远端列表里，每轮探测纯浪费额度）；② 仓库重新出现在星标列表 ⇒ 交集分支**清墓碑**；③ 墓碑卡再次 unstar **不发写请求**（必然 404），直接 `markRepoUnstarred` 进 24h 宽限期，搬备份时剔除 `tombstone`；④ 恢复窗口的「异常」分区只能**删除**（单条 / 勾选若干 / 全部），删除会**连同标签与备注**清掉 —— 不做「恢复」（仓库已不可访问，恢复只会造出下一次同步又判死的条目）。两个分区**各自带一行按钮**（都是「全选 / 全不选 / 批量动作」，批量动作分别是恢复选中、删除选中）—— 混在一排会让人以为「恢复选中」对异常仓库生效。**这套骨架只有一份实现** `makeSection()`：标题 / 列表 / 按钮行 / 勾选集 / 空态 / 禁用口径全部共用，差异只走参数（标题、批量动作、`variant: 'primary' | 'danger'`、额外按钮 `btnStop`）；**按钮永不 hidden**（空分区下方也保留「全选 / 全不选 / 批量动作」，只切 disabled）—— 按钮忽隐忽现比一直点不动更可疑；**行视图刻意不共用**（剩余时长 vs HTTP 状态）。新增分区一律走 `makeSection()`，不要再复制一份「全选/全不选 + 一段 refresh」——那样空态与禁用口径会再次分叉。新增读取 `tombstone` 的视图必须先确认它仍走 `stars_repo_cache`（不要另存一份成员关系）。
+- **D38 · 墓碑（仓库不可访问）**（4.22.0，全文 `docs/adr/0015`；④ 由 D41 扩展）：同步发现「本地有、远端星标列表无」的条目时，**必须先探测仓库本身**再决定去向。仓库可达（200）⇒ 手动取消 star，走既有 24h 宽限期（`applyExternalUnstar`）；**404 / 410 / 451** ⇒ 墓碑：条目**留在** `stars_repo_cache` 并写 `tombstone: { at, status }`，**标签/备注留在活区**（仍可筛选、可编辑、随导出）；其余状态（网络/403/限流）⇒ 本轮不动，**绝不**把不确定当墓碑。四条不可动的形状：① 已在墓碑上的条目**不重复探测**（它本就不在远端列表里，每轮探测纯浪费额度）；② 仓库重新出现在星标列表 ⇒ 交集分支**清墓碑**；③ 墓碑卡再次 unstar **不发写请求**（必然 404），直接 `markRepoUnstarred` 进 24h 宽限期，搬备份时剔除 `tombstone`；④ 恢复窗口的「异常」分区可**删除**（单条 / 勾选若干 / 全部；删除是**不加星的纯本地移除**，会连同标签与备注清掉，不可撤销），**4.26.0 起**还可**手动检查并恢复星标**（D41：仓库可达 ⇒ 重新加星，**写成功才**清墓碑并恢复正常卡；仍不可达 / 写入失败保持异常）。两个分区**各自带一行按钮**（都是「全选 / 全不选 / 批量动作」，批量动作分别是恢复选中、检查选中+删除选中）—— 混在一排会让人以为「恢复选中」对异常仓库生效。**这套骨架只有一份实现** `makeSection()`：标题 / 列表 / 按钮行 / 勾选集 / 空态 / 禁用口径全部共用，差异只走参数（标题、批量动作、可选 `alt` 第二批量动作、`variant: 'primary' | 'danger'`、额外按钮 `btnStop`/`btnCheckStop`）；**按钮永不 hidden**（空分区下方也保留「全选 / 全不选 / 批量动作」，只切 disabled）—— 按钮忽隐忽现比一直点不动更可疑；**行视图刻意不共用**（剩余时长 vs HTTP 状态）。新增分区一律走 `makeSection()`，不要再复制一份「全选/全不选 + 一段 refresh」——那样空态与禁用口径会再次分叉。新增读取 `tombstone` 的视图必须先确认它仍走 `stars_repo_cache`（不要另存一份成员关系）。
 
 - **D39 · 墓碑与宽限期随导出包走**（4.23.0，全文 `docs/adr/0016`）：`data` 段新增两段**可选**载荷 `tombstones` / `grace`，**只在非空时写入**（`schemaVersion` 仍 1）。它们承载的是「网格上已经看不到的仓库」—— 墓碑的元数据与宽限期的标签/备注**没有任何别的重建路径**（同步永远拉不回来），不带就是永久丢失。四条不可动的形状：① **导入顺序不可换**：先墓碑 → 再宽限期 → 最后 `tags`/`notes` 主循环（墓碑先进缓存，主循环才会把它的标签/备注写活区而不是判成「本地没有」丢进宽限期）；② 墓碑遇到**本地缓存已有**的仓库一律**跳过**（本地权威，可能已 re-star / 已重新同步，绝不拿旧快照覆盖，也不给它补打墓碑）；③ 宽限期条目按包里的**原始 `unstarredAt`** 重建（`restorePendingFromExport`，**已超时就丢弃**，不建也不续命）；但**本地已 star 时改成把标签/备注直接写活区**；④ 写活区的胜负规则**只有一份实现**（`applyToActive()`），新增去向必须复用它 —— 风险 23 的成因就是同一条规则有两份实现。同一 `repoId` 同时出现在 `grace` 段与 `tags`/`notes` 段时以**宽限期段为准**。
 
 - **D40 · 恢复窗口的仓库名是直链**（4.25.0，issue #6，全文 `docs/adr/0017`）：TM 菜单「♻️ 取消/异常的 Star 仓库」两个分区的行内仓库名，在可解析为 `owner/repo` 时必须是 `<a href="https://github.com/<owner>/<repo>">`，**`target="_blank"` + `rel="noopener noreferrer"`** —— 同页跳转会卸载页面、连正在跑的批量恢复（`restoreMany` 串行循环）一起中断。解析不出（旧条目只剩数字 repoId）⇒ 纯文本、**不猜地址**。五条不可动的形状：① 两个分区共用 `repoNameEl()`，不得各写一份；② 链接色只走 `theme.accentFg`（D35），不写字面量；③ 执行批量恢复期间链接**不禁用**（新标签页不影响原页面的队列）；④ 窗口打开**零网络** —— 名称取本地保存的数据，不做 `/repositories/{id}` 重解析（D34 的 API 通路不在这里用）；⑤ **点击范围只覆盖高亮文字**：外层 `<span>` 才是 `flex: 1 1 auto` 的项（吃满剩余宽度保持行对齐），`<a>` 在里面当内联元素、**不得自己带 `flex:1`** —— 否则链接盒子随 flex 撑开，点名字右侧空白也会跳转（实测改前 287.6px vs 文字 77.8px）。新增列表/分区若展示仓库名，复用这份实现。
+
+- **D41 · 异常仓库的手动检查与重新加星**（4.26.0，全文 `docs/adr/0018`）：恢复窗口异常分区每行有「检查」、批量按钮行有「检查选中」（与「删除选中」并立、共用同一勾选集）。检查 = 经 `enqueueMutation()` 调 `setStarState(getToken(), target, true)`（D34 解析；写通道静默分派）：**加星成功才** `clearRepoTombstone(repoId, 当前 fullName)`（可刷新改名后的全名）+ 移出行 + `applyFilters({ keepPage: true })`；**404/410/451（解析或写入阶段）⇒ 墓碑原样保留**（`at`/`status` 不改，不发写）；网络/401/403/429/5xx/写入失败/无凭证 ⇒ 保留墓碑、**不改本地数据**；401 经 `notifyTokenIssue` 上报，401、限流、无凭证让整批停住后续。`beforeWrite` 再确认墓碑仍在（用户排队期间删除则放弃写入）。**取消立即生效**（用户裁定）：`AbortSignal` 触发后 `checkTombstone` 立刻 resolve `cancelled`（不等待在途条目），`checkTombstones` 返回已获取结果、丢弃剩余；队列中未发出的条目 `cancelQueued()`，已发出的请求不回滚但结果不再写回本地。**关闭窗口 = 取消 + 不显示结果**：检查批次运行中 `关闭`/×/Esc/遮罩都走 `requestClose()`，abort 所有进行中的检查并立即关窗；之后只把已完成恢复的本地状态 `applyFilters`，不写 status、不弹 alert（恢复批次仍禁用关闭）。六条不可动的形状：① **检查必须重新加星**（用户裁定：未删除 = 用户仍想 star；GitHub 在仓库不可访问时去掉的 star 要补回），**禁止只清墓碑/只本地回滚**（D6/D7「恢复必须打远端」）；② 清墓碑唯一实现是 `clearRepoTombstone()`，**不得**在检查路径用 `removeTombstones()`（它会删除条目连带标签/备注，是删除按钮的语义）或复制一份 `delete cache[id].tombstone`；③ 判据与 D38 共用 `isGoneStatus()`（在 `api/repositories.ts`），不确定绝不当作恢复；④ 写入走全局串行变异队列（D10：串行硬要求、相邻写 ≥1s），与卡片星按钮/恢复共用队列；⑤ 检查与删除共用 `running` 互斥门、勾选集与 `makeSection()` 骨架（`alt` 批量动作），批量先 `confirm`（条数 + 预估耗时）、可取消、进度写 status 行；⑥ 窗口打开仍零网络（直链名称取自本地），只有点击检查才发 API 请求。
 
 ---
 
@@ -250,6 +268,7 @@
   ② 守卫缺起点断言：`tests/diag/assert-keep-page.js` 只把起点首卡与标签写进 `steps`，不写 `errors`；向 localStorage 镜像注入 `probe-leak` 后重载，起点读数异常而 `errors` 仍为空 ⇒「夹具封闭」这一性质无断言守护。
   ③ 夹具镜像清理按前缀全清，含 `stars_lang_colors`（`src/constants.ts:45`，不在 `SENSITIVE_KEYS` 内），每次运行会令 `src/langColors.ts:39` 缓存未命中并触发一次 linguist 请求。④ 该清理失败被 `catch {}` 静默吞掉，无 console 痕迹。
   ⑤ `tests/smoke/fixture.html` 自带的 GM stub 块在生成器注入 head 覆盖后成为死代码（既有问题）。⑥ `assert-keep-page.js` 那条守卫的结论仍只在 `file://` 夹具上（D36 那条已在真机复验，见「本轮交接」）。
+- **异常仓库手动检查的边界（4.26.0 / D41）**：检查 = 重新加星（经全局变异队列、相邻写 ≥1s、批量先 `confirm`）；**写成功才清墓碑**，写入失败/404/410/451/网络/401/403/429/5xx 一律保留墓碑；无 Token 且无 github.com 登录会话 ⇒ `no-credential`，不探测也不清墓碑；无 Token / classic 无 `repo` scope 时私有仓库仍是 404（与同步同源）；不自动定时复查；**取消/关闭不等待在途请求**（已发出的写可能仍在 GitHub 完成，但其结果被丢弃、本地墓碑等下一轮同步收口），队列中未发出的条目撤销；检查批次运行中可关闭，关闭后不显示结果、不弹 alert；恢复批次关闭仍禁用。
 - **dev HMR 需浏览器放行 CSP**。**classic token + 私有仓库**：无 `repo` scope 时可能把私有仓库误判 unstar（D3）。
 - **`GitHub-Verified-Fetch: true` 是玻璃地板**：无文档无契约（公开来源仅 2 次观测），GitHub 随时可收紧 ⇒ 只作观察项。
 - **既有变异请求没有显式 deadline**：可能长时间占用串行队列（元数据读取已覆盖 20 秒超时）。
