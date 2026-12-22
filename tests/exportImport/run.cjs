@@ -25,7 +25,7 @@ const { buildExportPackage, validateExportPackage, applyImportPackage } = requir
 const { saveTags, loadAllTags } = require('./.build/storage/tags.cjs');
 const { saveNote, loadAllNotes } = require('./.build/storage/notes.cjs');
 const { saveRepoData, loadRepoCache, hasApiData } = require('./.build/storage/repoCache.cjs');
-const { loadPendingDelete, addPendingFromImport, markRepoStarred, listRestorable, markRepoUnstarred } = require('./.build/storage/pendingDelete.cjs');
+const { loadPendingDelete, addPendingFromImport, markRepoStarred, listRestorable, markRepoUnstarred, reconcilePending, cleanupExpiredUnstarred, getPendingInGrace } = require('./.build/storage/pendingDelete.cjs');
 const { markRepoTombstone, listTombstones } = require('./.build/storage/tombstone.cjs');
 
 let pass = 0;
@@ -628,6 +628,225 @@ console.log('\n[16] setTokenVerified：唯一写入点 + 先身份后 token');
   ok('grace.tags 不是字符串数组 ⇒ 拒绝', !withData({ grace: { x: { name: 'a/b', tags: 'a', note: '', unstarredAt: 1 } } }).ok);
   ok('grace.unstarredAt 缺失 ⇒ 拒绝', !withData({ grace: { x: { name: 'a/b', tags: [], note: '' } } }).ok);
   ok('两段类型正确 ⇒ 接受', withData({}).ok);
+
+
+  console.log('\n[18] 4.27.0：数据交接的合并/收敛（R1/R2/R6）');
+  {
+    // 恢复：pending 与活区并集，pending 在前；cache 已存在时不覆盖元数据
+    reset();
+    saveRepoData('u1', { name: 'owner/u1', desc: 'cache-desc' });
+    saveTags('u1', ['active']);
+    saveNote('u1', 'active note');
+    store.set(pendingKey(), { u1: { name: 'old/name', desc: 'pending-desc', unstarredAt: Date.now() - 2 * 3600_000, _tags: ['pending'], _note: 'pending note' } });
+    markRepoStarred('u1', 'owner/u1');
+    eq('恢复：标签并集（pending 在前）', loadAllTags().u1, ['pending', 'active']);
+    eq('恢复：备注并集（空行连接）', loadAllNotes().u1, 'pending note\n\nactive note');
+    eq('恢复：cache 已存在时不覆盖本地元数据', loadRepoCache().u1.desc, 'cache-desc');
+    ok('恢复：pending 最后被删除', !loadPendingDelete().u1);
+
+    // unstar：已有 pending 时保留时间、并集数据；空活区不覆盖备份
+    reset();
+    saveRepoData('u2', { name: 'owner/u2' });
+    saveTags('u2', ['new']);
+    saveNote('u2', 'new note');
+    const t0 = Date.now() - 2 * 3600_000;
+    store.set(pendingKey(), { u2: { name: 'owner/u2', unstarredAt: t0, _tags: ['old'], _note: 'old note' } });
+    markRepoUnstarred('u2');
+    const u2 = loadPendingDelete().u2;
+    eq('unstar：标签并集（旧备份在前）', u2._tags, ['old', 'new']);
+    eq('unstar：备注并集', u2._note, 'old note\n\nnew note');
+    eq('unstar：不重置 unstarredAt', u2.unstarredAt, t0);
+    ok('unstar：cache 已删、活区已清', !loadRepoCache().u2 && !loadAllTags().u2);
+
+    // R2：同步已清空活区后，卡片回调的 markRepoUnstarred 不得把备份清空
+    reset();
+    store.set(pendingKey(), { r1: { name: 'o/r1', unstarredAt: t0, _tags: ['keep'], _note: 'keep note' } });
+    markRepoUnstarred('r1', { name: 'o/r1' });
+    const r1 = loadPendingDelete().r1;
+    eq('R2：空活区不覆盖 pending 标签', r1._tags, ['keep']);
+    eq('R2：空活区不覆盖 pending 备注', r1._note, 'keep note');
+    eq('R2：unstarredAt 保持原值', r1.unstarredAt, t0);
+
+    // 名称键缓存/名称键 pending 归一：target 用数字 ID，旧名称键的 cache 与 pending 合并清理
+    reset();
+    store.set('stars_repo_cache', { 'old/name': { name: 'old/name', desc: 'from-name-cache' } });
+    saveTags('old/name', ['name-tag']);
+    store.set(pendingKey(), { 'old/name': { name: 'old/name', unstarredAt: t0, _tags: ['name-tag'], _note: 'n' } });
+    markRepoUnstarred('101', { name: 'old/name' }, undefined, ['old/name']);
+    ok('名称键缓存被删、pending 归一到数字键', !loadRepoCache()['old/name'] && !!loadPendingDelete()['101']);
+    eq('…名称键活区被清', loadAllTags()['old/name'], undefined);
+
+    reset();
+    store.set('stars_repo_cache', { 'new/name': { name: 'new/name', desc: 'desc-name' } });
+    store.set(pendingKey(), { 'new/name': { name: 'new/name', unstarredAt: t0, _tags: ['t'], _note: 'n' } });
+    markRepoStarred('202', 'new/name');
+    ok('名称键缓存并入数字键并删除', !!loadRepoCache()['202'] && !loadRepoCache()['new/name']);
+    eq('…保留源缓存元数据、刷新名称', loadRepoCache()['202'].desc, 'desc-name');
+    eq('…标签写到数字键', loadAllTags()['202'], ['t']);
+
+    // 无 pending 的 star 成功：卡片是名称键时也把源 cache 归一到数字键
+    reset();
+    store.set('stars_repo_cache', { 'old/no-pending': { name: 'old/no-pending', desc: 'moved' } });
+    markRepoStarred('203', 'new/no-pending', 'old/no-pending');
+    ok('无 pending：名称键 cache 移到数字键', !!loadRepoCache()['203'] && !loadRepoCache()['old/no-pending']);
+    eq('…保留元数据并刷新名称', loadRepoCache()['203'].desc, 'moved');
+    eq('…name 用解析得到的新名', loadRepoCache()['203'].name, 'new/no-pending');
+
+    // R6：cache 已删但活区还有数据 → reconcile 并回 pending 后清空活区
+    reset();
+    store.set(pendingKey(), { r2: { name: 'o/r2', unstarredAt: Date.now(), _tags: ['p'], _note: 'pn' } });
+    store.set('stars_tags_111', { r2: ['a'] });
+    store.set('stars_notes_111', { r2: 'an' });
+    reconcilePending();
+    eq('R6：孤儿标签并入备份（pending 在前）', loadPendingDelete().r2._tags, ['p', 'a']);
+    eq('R6：孤儿备注并入备份', loadPendingDelete().r2._note, 'pn\n\nan');
+    ok('R6：活区孤儿已清空', !loadAllTags().r2 && !loadAllNotes().r2);
+
+    // 恢复半途崩溃态（cache 已有、活区空、pending 仍在）→ 下一次远端确认恢复
+    reset();
+    saveRepoData('r3', { name: 'o/r3' });
+    store.set(pendingKey(), { r3: { name: 'o/r3', unstarredAt: Date.now(), _tags: ['t3'], _note: 'n3' } });
+    reconcilePending();
+    eq('崩溃态：reconcile 先把备份补进活区', loadAllTags().r3, ['t3']);
+    markRepoStarred('r3', 'o/r3');
+    eq('崩溃态：远端确认后标签仍在', loadAllTags().r3, ['t3']);
+    eq('崩溃态：远端确认后备注仍在', loadAllNotes().r3, 'n3');
+    ok('崩溃态：远端确认后 pending 清掉', !loadPendingDelete().r3);
+  }
+
+  console.log('\n[19] 4.27.0：宽限期清理语义（R4）');
+  {
+    reset();
+    const oldAt = Date.now() - 25 * 3600_000;
+    store.set(pendingKey(), { e1: { name: 'o/e1', unstarredAt: oldAt, _tags: ['old'] } });
+    eq('过期未确认：getPendingInGrace 仍返回条目', !!getPendingInGrace('e1'), true);
+    cleanupExpiredUnstarred();
+    ok('过期未确认（无 cache）：加载时清理不删 pending', !!loadPendingDelete().e1);
+    const row = listRestorable().find((e) => e.repoId === 'e1');
+    ok('过期未确认：恢复窗口仍列出且标 expired', !!row && row.expired === true && row.remainingMs === 0);
+    cleanupExpiredUnstarred({ confirmed: true });
+    ok('同步确认后：数字键过期条目的清理才删除', !loadPendingDelete().e1);
+
+    reset();
+    store.set(pendingKey(), {
+      e2: { name: 'o/e2', unstarredAt: oldAt, _tags: ['old2'] },
+      'o/legacy': { name: 'o/legacy', unstarredAt: oldAt, _tags: ['legacy'] },
+    });
+    cleanupExpiredUnstarred({ confirmed: true });
+    ok('名称键 pending 不自动删除（无法按 ID 确认）', !!loadPendingDelete()['o/legacy']);
+
+    reset();
+    saveRepoData('e3', { name: 'o/e3' });
+    store.set(pendingKey(), { e3: { name: 'o/e3', unstarredAt: oldAt, _tags: ['e3-tag'] } });
+    cleanupExpiredUnstarred();
+    eq('过期且有 cache：重复安全清理把数据写回活区后删 pending', loadAllTags().e3, ['e3-tag']);
+    ok('…pending 已删、cache 仍在', !loadPendingDelete().e3 && !!loadRepoCache().e3);
+  }
+
+  console.log('\n[20] 4.27.0：导入的墓碑/pending 保护与归属（R11/R13）');
+  {
+    reset();
+    USER_ID = '111';
+    store.set(pendingKey(), { r1: { name: 'o/r1', unstarredAt: Date.now(), _tags: ['local'] } });
+    const pkgP = {
+      kind: 'github-star-manager-export', schemaVersion: 1, exportedAt: new Date().toISOString(), user: { id: '111' },
+      data: { tags: { r1: ['imported'] }, notes: {}, repoNames: { r1: 'o/r1' }, tombstones: { r1: { name: 'o/r1', at: 1, status: 404 } } },
+    };
+    applyImportPackage(pkgP);
+    ok('本地已有 pending ⇒ 不重建墓碑', !loadRepoCache().r1);
+    eq('…包内标签进入 pending', loadPendingDelete().r1._tags, ['imported']);
+    ok('…导入成功后 marker 清空', store.get('stars_import_state') === null || store.get('stars_import_state') === undefined);
+
+    reset();
+    USER_ID = '222';
+    store.set('stars_repo_cache', { r2: { name: 'o/r2' } });
+    const pkgO = {
+      kind: 'github-star-manager-export', schemaVersion: 1, exportedAt: new Date().toISOString(), user: { id: '111' },
+      data: { tags: { r2: ['owner-111-tag'] }, notes: { r2: 'owner-111-note' }, repoNames: {} },
+    };
+    applyImportPackage(pkgO, '111');
+    ok('显式 owner：导入写到 111 的键', !!store.get('stars_tags_111') && store.get('stars_tags_111').r2[0] === 'owner-111-tag');
+    ok('…没有写当前登录者/222 的键', !(store.get('stars_tags_222') || {}).r2);
+    ok('…备注同样写到 111', store.get('stars_notes_111')?.r2 === 'owner-111-note');
+    USER_ID = '111';
+  }
+
+  console.log('\n[21] 4.27.0：GM 存储层默认值/脏镜像（R3）');
+  {
+    const oldGet = global.GM_getValue, oldSet = global.GM_setValue, oldLS = global.localStorage;
+    const gs = new Map(), ls = new Map();
+    global.GM_getValue = (k, d) => (gs.has(k) ? structuredClone(gs.get(k)) : d);
+    global.GM_setValue = (k, v) => { gs.set(k, structuredClone(v)); };
+    global.localStorage = {
+      getItem: (k) => (ls.has(k) ? ls.get(k) : null),
+      setItem: (k, v) => { ls.set(k, String(v)); },
+      removeItem: (k) => { ls.delete(k); },
+    };
+    const gm = require('./.build/gm.cjs');
+    const LS_PREFIX = 'github-star-manager::';
+    gs.set('stars_tags_111', {});
+    ls.set(LS_PREFIX + 'stars_tags_111', JSON.stringify({ r1: ['resurrect'] }));
+    eq('GM 合法存着 {} ⇒ 不再被旧镜像复活', gm.gmGet('stars_tags_111', {}), {});
+    eq('…GM 仍保持 {}', gs.get('stars_tags_111'), {});
+
+    gs.clear(); ls.clear();
+    global.GM_setValue = () => { throw new Error('quota'); };
+    const failed = gm.gmSet('stars_tags_111', { r2: ['new-val'] });
+    ok('GM 写失败 + LS 成功 ⇒ 结果 ok/ls', failed.ok === true && failed.gm === false && failed.ls === true);
+    global.GM_setValue = (k, v) => { gs.set(k, structuredClone(v)); };
+    eq('下次读取优先返回 LS 的新值', gm.gmGet('stars_tags_111', {}), { r2: ['new-val'] });
+    eq('…并把新值补写回 GM', gs.get('stars_tags_111'), { r2: ['new-val'] });
+
+    // 敏感键永不从 LS 读
+    gs.clear(); ls.clear();
+    ls.set(LS_PREFIX + 'github_pat', JSON.stringify('ghp_old_mirror'));
+    eq('敏感键不会被历史 LS 镜像回灌', gm.gmGet('github_pat', ''), '');
+    ok('…并清掉历史镜像', !ls.has(LS_PREFIX + 'github_pat'));
+
+    // 信封 dirty：GM 失败、LS 成功；再遇 GM+LS 双失败时必须保留上一份 dirty 镜像
+    gs.clear(); ls.clear();
+    ok('正常双通道写成功', gm.gmSet('stars_notes_111', { r1: 'v1' }).ok === true);
+    global.GM_setValue = () => { throw new Error('gm down'); };
+    const r2 = gm.gmSet('stars_notes_111', { r1: 'v2' });
+    ok('GM 失败 + LS 成功 ⇒ ok 且镜像带 dirty', r2.ok === true && r2.ls === true && r2.gm === false);
+    const envelope = JSON.parse(ls.get(LS_PREFIX + 'stars_notes_111'));
+    ok('镜像信封把 dirty 与值放在同一个 LS 键', envelope.__gsmMirror === 1 && envelope.dirty === true && envelope.value.r1 === 'v2');
+    const goodLS = global.localStorage;
+    global.localStorage = {
+      getItem: goodLS.getItem,
+      removeItem: goodLS.removeItem,
+      setItem: () => { throw new Error('ls quota'); },
+    };
+    const r3 = gm.gmSet('stars_notes_111', { r1: 'v3' });
+    ok('GM+LS 双失败 ⇒ 失败', r3.ok === false && r3.gm === false && r3.ls === false);
+    global.localStorage = goodLS;
+    global.GM_setValue = (k, v) => { gs.set(k, structuredClone(v)); };
+    eq('双失败后仍能读回上一份 dirty 镜像（不删旧 LS）', gm.gmGet('stars_notes_111', {}), { r1: 'v2' });
+    eq('…并补写回 GM', gs.get('stars_notes_111'), { r1: 'v2' });
+
+    // GM 读失败时不得拿（可能更旧的）LS 镜像覆盖 GM
+    gs.clear(); ls.clear();
+    gm.gmSet('stars_notes_111', { r1: 'from-gm' });
+    ls.set(LS_PREFIX + 'stars_notes_111', JSON.stringify({ r1: 'legacy-ls-old' }));
+    const goodGet = global.GM_getValue;
+    global.GM_getValue = () => { throw new Error('gm read failed'); };
+    eq('GM 读失败：本次只读回退到 LS', gm.gmGet('stars_notes_111', {}), { r1: 'legacy-ls-old' });
+    eq('…但不回写 GM（不覆盖较新的 GM 值）', gs.get('stars_notes_111'), { r1: 'from-gm' });
+    global.GM_getValue = goodGet;
+
+    global.GM_getValue = oldGet; global.GM_setValue = oldSet; global.localStorage = oldLS;
+  }
+
+  console.log('\n[22] 4.27.0：导入状态标记未完成时不消费（提示用）');
+  {
+    reset();
+    USER_ID = '111';
+    store.set('stars_import_state', { userId: '111', startedAt: Date.now() });
+    const { consumeImportIncompleteMarker } = require('./.build/storage/exportImport.cjs');
+    ok('归属不同：不消费标记', consumeImportIncompleteMarker('222') === null && !!store.get('stars_import_state'));
+    ok('当前归属为空：也不消费非空归属的标记', consumeImportIncompleteMarker('') === null && !!store.get('stars_import_state'));
+    ok('归属相同：消费并清空', consumeImportIncompleteMarker('111') !== null && store.get('stars_import_state') === null);
+  }
 
   console.log(`\n结果：${pass} 通过 / ${fail} 失败`);
   process.exit(fail ? 1 : 0);

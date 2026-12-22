@@ -124,43 +124,61 @@ function findOnPageForm(fullName: string, wantStar: boolean): HTMLFormElement | 
   return document.querySelector<HTMLFormElement>(`form[action="${action}"]`);
 }
 
+/* ---------------- 写请求超时（4.27.0，R21，ADR 0011 的既有局限） ---------------- */
+
+/** 变异请求的显式 deadline。超时 = 结果不确定（服务端可能已执行）；本地不提交，由下一次同步收敛。 */
+const WRITE_TIMEOUT_MS = 20_000;
+/** 覆盖**整个写请求**（含响应头与所需的响应体读取）；超时同样走 signal。 */
+async function withWriteDeadline<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const ctrl = new AbortController();
+  const timer = globalThis.setTimeout(() => ctrl.abort(), WRITE_TIMEOUT_MS);
+  try {
+    return await fn(ctrl.signal);
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
 /* ---------------- REST 通道 ---------------- */
 
 async function restWrite(pat: string, fullName: string, wantStar: boolean): Promise<TransportOutcome> {
-  const url = starredUrl(fullName);
-  let resp: Response;
-  try {
-    await waitForMutationSlot();
-    resp = await fetch(url, {
-      method: wantStar ? 'PUT' : 'DELETE',
-      redirect: 'error',
-      credentials: 'omit',
-      headers: {
-        Authorization: `Bearer ${pat}`,
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
-    });
-  } catch (err) {
-    return { ok: false, reason: 'network', status: 0, detail: String(err) };
-  }
-  // 204 = 成功；304 官方列在可能状态码里但未说明触发条件，保守当成功（ADR 0003 之外的既有权衡）
-  if (resp.status === 204 || resp.status === 304) return { ok: true, via: 'rest' };
-
-  if (resp.status === 401) return { ok: false, reason: 'unauthorized', status: 401 };
-  if (resp.status === 403 || resp.status === 429) {
-    let text = '';
+  return withWriteDeadline(async (signal) => {
+    const url = starredUrl(fullName);
+    let resp: Response;
     try {
-      text = await resp.text();
-    } catch {
-      /* 读体失败不影响限流判定 */
+      await waitForMutationSlot();
+      resp = await fetch(url, {
+        method: wantStar ? 'PUT' : 'DELETE',
+        redirect: 'error',
+        credentials: 'omit',
+        headers: {
+          Authorization: `Bearer ${pat}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+        signal,
+      });
+    } catch (err) {
+      return { ok: false, reason: 'network', status: 0, detail: String(err) };
     }
-    if (hasRateLimitSignal(resp, text)) {
-      return { ok: false, reason: 'rate-limited', status: resp.status, detail: text.slice(0, 200) };
+    // 204 = 成功；304 官方列在可能状态码里但未说明触发条件，保守当成功（ADR 0003 之外的既有权衡）
+    if (resp.status === 204 || resp.status === 304) return { ok: true, via: 'rest' };
+
+    if (resp.status === 401) return { ok: false, reason: 'unauthorized', status: 401 };
+    if (resp.status === 403 || resp.status === 429) {
+      let text = '';
+      try {
+        text = await resp.text();
+      } catch {
+        /* 读体失败不影响限流判定 */
+      }
+      if (hasRateLimitSignal(resp, text)) {
+        return { ok: false, reason: 'rate-limited', status: resp.status, detail: text.slice(0, 200) };
+      }
+      return { ok: false, reason: 'permission-denied', status: resp.status, detail: text.slice(0, 200) };
     }
-    return { ok: false, reason: 'permission-denied', status: resp.status, detail: text.slice(0, 200) };
-  }
-  if (resp.status === 404) return { ok: false, reason: 'not-found', status: 404 };
-  return { ok: false, reason: 'unknown', status: resp.status };
+    if (resp.status === 404) return { ok: false, reason: 'not-found', status: 404 };
+    return { ok: false, reason: 'unknown', status: resp.status };
+  });
 }
 
 /* ---------------- 网页通道 ---------------- */
@@ -203,69 +221,72 @@ async function webWrite(
   wantStar: boolean,
   tokenOverride?: string,
 ): Promise<TransportOutcome> {
-  const action = formAction(fullName, wantStar);
-  const form = tokenOverride ? null : findOnPageForm(fullName, wantStar);
-  let body: FormData;
-  if (tokenOverride) {
-    body = new FormData();
-    body.append('authenticity_token', tokenOverride);
-    body.append('context', 'user_stars');
-  } else if (form) {
-    // 单条场景：表单就在页面上，直接用它的真实 token（免费且比 VF 更正当）
-    body = new FormData(form);
-  } else {
-    body = offPageBody();
-  }
-
-  let resp: Response;
-  try {
-    await waitForMutationSlot();
-    resp = await fetch(`https://github.com${action}`, {
-      method: 'POST',
-      redirect: 'error',
-      credentials: 'same-origin',
-      headers: {
-        'GitHub-Verified-Fetch': 'true',
-        'X-Requested-With': 'XMLHttpRequest',
-        Accept: 'application/json',
-      },
-      body,
-    });
-  } catch (err) {
-    return { ok: false, reason: 'network', status: 0, detail: String(err) };
-  }
-
-  // 422 的响应体是 HTML（即便带 Accept: application/json）→ 一律 text() 后再试 JSON.parse
-  let text = '';
-  try {
-    text = await resp.text();
-  } catch {
-    /* 读体失败：状态码仍可判定 */
-  }
-  const json = (() => {
-    try {
-      return JSON.parse(text || 'null') as unknown;
-    } catch {
-      return null;
+  return withWriteDeadline(async (signal) => {
+    const action = formAction(fullName, wantStar);
+    const form = tokenOverride ? null : findOnPageForm(fullName, wantStar);
+    let body: FormData;
+    if (tokenOverride) {
+      body = new FormData();
+      body.append('authenticity_token', tokenOverride);
+      body.append('context', 'user_stars');
+    } else if (form) {
+      // 单条场景：表单就在页面上，直接用它的真实 token（免费且比 VF 更正当）
+      body = new FormData(form);
+    } else {
+      body = offPageBody();
     }
-  })();
 
-  if (resp.ok) {
-    // 只确认 HTTP 成功，不能据此声称独立复核了远端方向。曾检查反向表单是否出现，
-    // 但 stars 页两方向表单恒并存，且我们的 fetch 不会触发 GitHub 原生 DOM 更新。
-    // 当前页与离页都没有可靠的方向复核；count 也只是总数快照，不是本次动作的增量。
-    return { ok: true, via: 'web' };
-  }
+    let resp: Response;
+    try {
+      await waitForMutationSlot();
+      resp = await fetch(`https://github.com${action}`, {
+        method: 'POST',
+        redirect: 'error',
+        credentials: 'same-origin',
+        headers: {
+          'GitHub-Verified-Fetch': 'true',
+          'X-Requested-With': 'XMLHttpRequest',
+          Accept: 'application/json',
+        },
+        body,
+        signal,
+      });
+    } catch (err) {
+      return { ok: false, reason: 'network', status: 0, detail: String(err) };
+    }
 
-  const detail = `HTTP ${resp.status}｜json=${json === null ? 'no' : 'yes'}｜${text.slice(0, 200)}`;
-  if (resp.status === 422) return { ok: false, reason: 'csrf-failed', status: 422, detail };
-  if (resp.status === 401) return { ok: false, reason: 'unauthorized', status: 401, detail };
-  if (resp.status === 403 || resp.status === 429) {
-    if (hasRateLimitSignal(resp, text)) return { ok: false, reason: 'rate-limited', status: resp.status, detail };
-    return { ok: false, reason: 'permission-denied', status: resp.status, detail };
-  }
-  if (resp.status === 404) return { ok: false, reason: 'not-found', status: 404, detail };
-  return { ok: false, reason: 'unknown', status: resp.status, detail };
+    // 422 的响应体是 HTML（即便带 Accept: application/json）→ 一律 text() 后再试 JSON.parse
+    let text = '';
+    try {
+      text = await resp.text();
+    } catch {
+      /* 读体失败：状态码仍可判定 */
+    }
+    const json = (() => {
+      try {
+        return JSON.parse(text || 'null') as unknown;
+      } catch {
+        return null;
+      }
+    })();
+
+    if (resp.ok) {
+      // 只确认 HTTP 成功，不能据此声称独立复核了远端方向。曾检查反向表单是否出现，
+      // 但 stars 页两方向表单恒并存，且我们的 fetch 不会触发 GitHub 原生 DOM 更新。
+      // 当前页与离页都没有可靠的方向复核；count 也只是总数快照，不是本次动作的增量。
+      return { ok: true, via: 'web' };
+    }
+
+    const detail = `HTTP ${resp.status}｜json=${json === null ? 'no' : 'yes'}｜${text.slice(0, 200)}`;
+    if (resp.status === 422) return { ok: false, reason: 'csrf-failed', status: 422, detail };
+    if (resp.status === 401) return { ok: false, reason: 'unauthorized', status: 401, detail };
+    if (resp.status === 403 || resp.status === 429) {
+      if (hasRateLimitSignal(resp, text)) return { ok: false, reason: 'rate-limited', status: resp.status, detail };
+      return { ok: false, reason: 'permission-denied', status: resp.status, detail };
+    }
+    if (resp.status === 404) return { ok: false, reason: 'not-found', status: 404, detail };
+    return { ok: false, reason: 'unknown', status: resp.status, detail };
+  });
 }
 
 /* ---------------- 静默分派 ---------------- */

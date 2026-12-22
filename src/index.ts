@@ -17,8 +17,11 @@ import {
   setTokenSavedHandler,
 } from './tokenConfig';
 import { setTokenVerified } from './storage/accountIdentity';
-import { cleanupExpiredUnstarred } from './storage/pendingDelete';
+import { cleanupExpiredUnstarred, reconcilePending } from './storage/pendingDelete';
+import { consumeImportIncompleteMarker } from './storage/exportImport';
+import { getStorageUserId } from './storage/tags';
 import { registerHideListsMenu, setHideListsRepositionHandler } from './ui/hideListsMenu';
+import { pushNotice } from './ui/notifications';
 import {
   mountAccountGuard,
   repositionAccountBanner,
@@ -42,16 +45,24 @@ import { enterOtherStarsView, exitOtherStarsViewIfActive } from './otherStarsVie
  * ============================================================ */
 let starsSetupDone = false;
 
-/** 幂等：门控类 + 样式 + 一次性存储清理（4.16.0 起只剩超期备份清扫，迁移已按 D30 删除）。profile 页直入（样式从未注入过）也走这里。 */
+/** 幂等：门控类 + 样式 + 一次性存储清理（4.16.0 起只剩宽限期清扫，迁移已按 D30 删除）。profile 页直入（样式从未注入过）也走这里。 */
 function ensureStarsSetup(): void {
   // 门控类在这里对齐（而不是只在 document-start）：跨断点从窄回到桌面时，
   // teardown 已把 gsm-hide-lists 摘掉，这里负责按当前视口 + 开关重新挂上。
   applyHideListsGate();
   ensureLayoutStyles();
-  // 超期备份清理与视口无关（数据不随窗口大小改变，回滚也不回滚数据）
+  // 4.27.0：宽限期收敛与视口无关（数据不随窗口大小改变，回滚也不回滚数据）。
+  // 先 reconcile 把 cache+pending / 孤儿活区收敛，再做“重复安全”的过期清理；
+  // 破坏性的“确认未 star 后删除”只在成功且内容有变化的同步之后（fullSync 收尾）执行。
   if (starsSetupDone) return;
   starsSetupDone = true;
+  reconcilePending();
   cleanupExpiredUnstarred();
+  // 4.27.0：上次导入可能中途被终止（标记只在下一次成功导入时清掉）。提示用户重导同一文件。
+  const incompleteImport = consumeImportIncompleteMarker(getStorageUserId());
+  if (incompleteImport) {
+    pushNotice('上次导入可能未完成，建议重新导入同一文件以补齐缺失的部分。', 'warn');
+  }
 }
 
 /** 离开 Stars：撤掉布局主表 + 清掉入场标记。幂等。 */
@@ -322,6 +333,10 @@ function showSetupBanner(issueDetail?: string): void {
     tokMsg.textContent = '正在确认 Token 所属账号…';
     void setTokenVerified(tokInput.value).then((outcome) => {
       tokSave.disabled = false;
+      if (outcome.result === 'save-failed') {
+        tokMsg.textContent = '保存失败：本地存储写入未成功，请检查 Tampermonkey 存储/配额后重试';
+        return;
+      }
       if (outcome.result === 'invalid') {
         tokMsg.textContent = '前缀不对：预期 ghp_ / gho_（classic）或 github_pat_（fine-grained）';
         return;
@@ -608,8 +623,9 @@ function init(): void {
   // 4.8.0 起不再从详情页提取缓存数据（extract.ts 已删）：它写的字段 API 全覆盖，
   // 且 DOM 时间字段与 API 语义不一致，曾是回写脏态的源头（zai-org/ZCode 案例）。
   if (isRepoDetailPage) {
-    // 详情页：只清理超期备份。不再监听 star/unstar（4.9.0 决策 D17：星状态真相只由整表
+    // 详情页：只做重复安全的宽限期收敛/清理。不再监听 star/unstar（4.9.0 决策 D17：星状态真相只由整表
     // 同步判定，与用户从哪个页面点的无关），也不再触碰该页 GitHub 拥有的 star 按钮 DOM。
+    reconcilePending();
     cleanupExpiredUnstarred();
     return;
   }

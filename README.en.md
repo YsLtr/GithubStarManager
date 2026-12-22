@@ -42,7 +42,7 @@ It runs as a userscript (Tampermonkey / Violentmonkey) inside GitHub pages and i
 
 - The star button on each card stars/unstars in place, without leaving the page.
 - All write requests run serially with at least a 1-second gap (following GitHub's official best practices — no concurrency, no automatic retries).
-- After an unstar, tags and notes are **kept for 24 hours** (grace period). During that window you can restore from the TM menu item "♻️ 取消/异常的 Star 仓库"; repos that became unreachable (404/410/451) appear in the same window's abnormal section, where you can select them and press "检查选中" (or the per-row "检查") to re-check them through the API: reachable repos are **re-starred**, leave the abnormal section and return to normal cards, while still-unreachable or unrecoverable ones stay unchanged. You can also delete them (together with their tags and notes). During a check, "取消检查" ends it immediately (showing only results already obtained), and closing the window is equivalent to cancel without showing results. Click a repo name in the window to open it in a new tab for a quick check. Restoring really calls the remote API, not just a local rollback.
+- After an unstar, tags and notes are **kept for at least 24 hours** (grace period; after that they are only cleaned up once a **successful sync confirms the repo is still not starred** — without a token or with failing syncs they stay). During that window you can restore from the TM menu item "♻️ 取消/异常的 Star 仓库"; repos that became unreachable (404/410/451) appear in the same window's abnormal section, where you can select them and press "检查选中" (or the per-row "检查") to re-check them through the API: reachable repos are **re-starred**, leave the abnormal section and return to normal cards, while still-unreachable or unrecoverable ones stay unchanged. You can also delete them (together with their tags and notes). During a check, "取消检查" ends it immediately (showing only results already obtained), and closing the window is equivalent to cancel without showing results. Click a repo name in the window to open it in a new tab for a quick check. Restoring really calls the remote API, not just a local rollback.
 - Clicking the button again while a request is queued cancels that operation (the request is never sent).
 
 ### Import / export
@@ -51,7 +51,7 @@ It runs as a userscript (Tampermonkey / Violentmonkey) inside GitHub pages and i
 - "📥 导入数据（标签/备注）" opens a large dialog where you can pick a file or drag a JSON in.
 - Import rule (two destinations, **one win/lose rule**): **already-starred repos** are written to the live area, **repos you have not starred** go into the 24-hour grace period; in both cases the file's tags/notes **overwrite** your local ones, while anything the file does **not** give (or gives as empty) **keeps** your local value.
 - The export contains **no token**, no sync metadata (ETag baselines), no grace-period backups and no **descriptive** repository metadata (language / stars / description — sync provides those). It only carries each repo's **identifier** (`owner/repo`), so imports can be restored by hand. It carries a user ID and can only be imported into the same account.
-- Import **usually does not trigger a sync** (writing the data is the whole job; whether to pull from the remote is your call). The one exception: if this machine has never synced (no repo cache at all), a sync runs first so the script knows which repos you already star. If a repo in the file is not starred locally, its tags/note go into a **24-hour grace period** (re-star it, or let any successful sync find it starred remotely, and it is restored automatically; after 24h it is deleted). The count is shown in the completion dialog.
+- Import **usually does not trigger a sync** (writing the data is the whole job; whether to pull from the remote is your call). The one exception: if this machine has never synced (no repo cache at all), a sync runs first so the script knows which repos you already star. If a repo in the file is not starred locally, its tags/note go into a **24-hour grace period** (re-star it, or let any successful sync find it starred remotely, and it is restored automatically; after 24h it is only deleted once a successful sync confirms the repo is still not starred). The count is shown in the completion dialog.
 
 ### Other users' Stars pages
 
@@ -143,7 +143,7 @@ No. Tags and notes live in local userscript storage and are isolated per signed-
 
 ### Do I lose my tags after unstarring a repo?
 
-No. They are kept for 24 hours, during which the TM menu item "♻️ 取消/异常的 Star 仓库" restores the repo with its tags and notes intact. Only after 24 hours are they actually discarded.
+No. They are kept for at least 24 hours, during which the TM menu item "♻️ 取消/异常的 Star 仓库" restores the repo with its tags and notes intact. After 24 hours they are only discarded once a successful sync confirms the repo is still not starred; without a token or with failing syncs they are not removed just because time passed.
 
 ### Why does it say my token's account doesn't match?
 

@@ -18,16 +18,14 @@ import { applyFilters, deferApply } from './filters';
 import { gmRegisterMenuCommand } from './gm';
 import { hasInlineEditor, mergeDraftIntoGraceBackup } from './inlineEdit';
 import { filterState } from './state';
-import { getNote, saveNote } from './storage/notes';
 import { setTokenVerified } from './storage/accountIdentity';
-import { loadPendingDelete, savePendingDelete } from './storage/pendingDelete';
-import { loadRepoCache, saveRepoCache } from './storage/repoCache';
-import { getTags, saveTags } from './storage/tags';
+import { findPendingKey, loadPendingDelete, markRepoUnstarred } from './storage/pendingDelete';
+import { loadRepoCache } from './storage/repoCache';
 import { loadViewerCacheForView } from './cardState';
 import { renderCardTagAndNoteAreas } from './cardAreas';
 import { setStarButtonVisual } from './ui/cards';
 import { isReadOnlyView } from './viewContext';
-import type { PendingDeleteMap, RepoCache } from './types';
+import { getStorageUserId } from './storage/tags';
 
 import {
   getToken,
@@ -60,6 +58,10 @@ async function promptForToken(notify = true): Promise<void> {
   // 4.18.0：保存改走唯一写入点 setTokenVerified —— 它先 `GET /user` 确认这份凭证属于哪个账号，
   // 再落库 token（顺序不可颠倒，否则「token 已存在但身份未知」的窗口会让归属暂时按登录者分区）。
   const outcome = await setTokenVerified(input);
+  if (outcome.result === 'save-failed') {
+    window.alert('Token 保存失败：本地存储写入未成功。请检查 Tampermonkey 存储/配额后重试；当前 Token 未被更改。');
+    return;
+  }
   if (outcome.result === 'invalid') {
     window.alert('无法识别的 token 前缀：预期 ghp_ / gho_（classic）或 github_pat_（fine-grained）。未保存。');
     return;
@@ -105,32 +107,27 @@ export function registerTokenMenu(): void {
  * 实测案例：zai-org/ZCode 每次同步恒报 1 个外部 unstar）。
  * @returns 是否「新确认」（首次入宽限区）；已在宽限区的自愈返回 false，供计数去重。
  */
-function confirmExternalUnstar(repoId: string, path: string): boolean {
-  const pending: PendingDeleteMap = loadPendingDelete();
-  const existed = !!pending[repoId];
-  const cache: RepoCache = loadRepoCache();
-  if (!existed) {
-    pending[repoId] = Object.assign({}, cache[repoId] || { name: path.replace(/^\//, '') }, {
-      name: path.replace(/^\//, '') || cache[repoId]?.name || '',
-      unstarredAt: Date.now(),
-      _tags: getTags(repoId),
-      _note: getNote(repoId),
-    });
-    savePendingDelete(pending);
+function confirmExternalUnstar(repoId: string, path: string, owner?: string): boolean {
+  const name = path.replace(/^\//, '');
+  const pending = loadPendingDelete(owner);
+  // 4.27.0：pending 可能挂在数字键，也可能是历史/他人页产生的名称键 —— 统一用 findPendingKey 判“是否已有备份”。
+  const existed = findPendingKey(pending, repoId, name) !== null;
+  const cache = loadRepoCache();
+  const seed = cache[repoId] || { name };
+  // 复用 markRepoUnstarred 的唯一合并/写序实现：pending 合并（pending 优先 + 并集，空不覆盖）→ 删 cache → 清活区。
+  const ok = markRepoUnstarred(repoId, seed, owner);
+  if (!ok) {
+    console.warn(`[github-star-manager] 外部 unstar 的本地提交未完成（${path}）；保留原状，下一轮同步重试`);
+    return false;
   }
-  if (cache[repoId]) {
-    delete cache[repoId];
-    saveRepoCache(cache);
-  }
-  if (getTags(repoId).length > 0) saveTags(repoId, []);
-  if (getNote(repoId)) saveNote(repoId, '');
   if (!existed) {
     console.log(
       `[github-star-manager] ★ 核对确认外部 unstar: ${path}（标签/备注已备份入 24h 宽限期区，` +
         '期间在详情页重新 star 可恢复）'
     );
   }
-  syncCardAfterStarChange(repoId, false);
+  // 4.27.0：归属切换后不拿当前账号数据重画旧卡片；数据已写入发起账号。
+  if (owner === undefined || owner === getStorageUserId()) syncCardAfterStarChange(repoId, false);
   return !existed;
 }
 
@@ -192,6 +189,6 @@ export function syncCardAfterStarChange(repoId: string, isStarred: boolean): voi
  * P4 整表已确认的外部 unstar（远端权威，跳过逐条双 404；管线与核对确认完全一致）。
  * @returns 是否「新确认」；false = 已在宽限区的缓存回写脏态自愈，不计入本轮 unstar 计数。
  */
-export function applyExternalUnstar(repoId: string, path: string): boolean {
-  return confirmExternalUnstar(repoId, path);
+export function applyExternalUnstar(repoId: string, path: string, owner?: string): boolean {
+  return confirmExternalUnstar(repoId, path, owner);
 }

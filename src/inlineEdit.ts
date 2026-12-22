@@ -17,7 +17,7 @@
 // 分片、重绘后原样带回（`renderBrowsePage` 的 bottomPager 搬移），本就不会被销毁；
 // 把它算进来只会让「在第 N 页跳页时恰好有一次同步回来」变成无谓的挂起。
 
-import { loadPendingDelete, savePendingDelete } from './storage/pendingDelete';
+import { findPendingKey, loadPendingDelete, savePendingDelete } from './storage/pendingDelete';
 
 const INLINE_EDIT_SELECTOR = '.stars-card-notes-edit, .stars-tag-input';
 
@@ -122,6 +122,12 @@ function onPressEnd(): void {
  * 开始监听「指针按着没有」。**在编辑框被创建时调**（那时才第一次可能出现「按着的同时失焦」），
  * 不在模块加载时挂 —— 窄视口下脚本必须一行都不碰页面（D18）。幂等：挂一次，到视图销毁才摘。
  */
+/** 4.27.0（R20，用户裁定允许）：页面离开（刷新/关闭/导航）时把还开着的编辑器按失焦语义提交。
+ *  只在编辑器存在期间注册（与按压跟踪同生命周期，遵守 D18），不是全局常驻监听。 */
+function onPageHide(): void {
+  commitInlineEditors();
+}
+
 export function armPressTracking(): void {
   if (pressTrackingArmed) return;
   pressTrackingArmed = true;
@@ -131,6 +137,7 @@ export function armPressTracking(): void {
   // 在窗口外松开时页面收不到 pointerup（鼠标没有隐式指针捕获），只能靠窗口失焦兜；
   // 标志卡在 true 会让此后每次编辑器收尾都排进「等松手」而永不兑现。
   window.addEventListener('blur', onPressEnd);
+  window.addEventListener('pagehide', onPageHide);
 }
 
 /** 此刻是否按着指针（重绘挂起门用它决定「现在能不能换 DOM」） */
@@ -151,6 +158,7 @@ export function disarmPressTracking(): void {
   window.removeEventListener('pointerup', onPressEnd, true);
   window.removeEventListener('pointercancel', onPressEnd, true);
   window.removeEventListener('blur', onPressEnd);
+  window.removeEventListener('pagehide', onPageHide);
   pressInFlight = false;
   // 排队的收尾就地跑掉而不是丢弃：它们只做「拆编辑框 / 重画本卡区域」这类 DOM 收尾，
   // 调用方随后会整棵拆掉视图，跑一遍是幂等的；丢掉则会在自己的注释里留下「草稿收尾会执行」
@@ -225,7 +233,9 @@ export function mergeDraftIntoGraceBackup(repoId: string, card: HTMLElement): vo
   if (!textarea && !tagInput) return;
 
   const pending = loadPendingDelete();
-  const entry = pending[repoId];
+  // 4.27.0：pending 可能是历史/他人页产生的名称键；用卡片的 repoName 一起找，避免草稿落到找不到的键。
+  const key = findPendingKey(pending, repoId, (card.dataset.repoName || '').replace(/^\//, ''));
+  const entry = key ? pending[key] : null;
   if (!entry) return;
 
   // 备注：与 `ui/notes.ts` 的 commit 同一口径（trim 后整段覆盖，空串 = 用户清空了备注）
@@ -237,5 +247,8 @@ export function mergeDraftIntoGraceBackup(repoId: string, card: HTMLElement): vo
     if (val && !(entry._tags || []).includes(val)) entry._tags = [...(entry._tags || []), val];
   }
 
-  savePendingDelete(pending);
+  const saved = savePendingDelete(pending);
+  if (!saved.ok) {
+    console.warn('[github-star-manager] 外部取关时把编辑草稿并入宽限期备份失败（草稿仍保留在原编辑器里）');
+  }
 }

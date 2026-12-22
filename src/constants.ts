@@ -51,6 +51,9 @@ export const STORAGE_KEYS = {
   /** 归属不符警告的关闭态（4.11.0）：`<tokenId>#<sessionId>`。仅当该组合变化（换 token / 换登录账号）
    *  才重新弹出 —— 属**页面级偏好**，不随视口回滚（见 viewTeardown 的边界）。 */
   accountBannerDismissed: 'stars_account_banner_dismissed',
+  /** 导入进行中标记（4.27.0）：非 null = 上次导入开始但未确认完成。仅用于下次加载提示重导；
+   *  不属于导出包、不参与导入导出格式。 */
+  importState: 'stars_import_state',
 } as const;
 
 /** 脚本给「被自己改过 display 的原生节点」打的标记（4.9.1）。teardown 只按这个标记回滚，

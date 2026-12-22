@@ -25,6 +25,8 @@
 // 失败只报结果，不暴露写通道实现（ADR 0006）。
 
 import { gmRegisterMenuCommand } from '../gm';
+import { getToken } from '../tokenConfig';
+import { getStorageUserId } from '../storage/tags';
 import { applyFilters } from '../filters';
 import { estimateBatchSeconds, restoreMany, restoreOne, type RestoreOutcome } from '../restore';
 import { formatRemaining, listRestorable, type RestorableEntry } from '../storage/pendingDelete';
@@ -36,6 +38,9 @@ import { borderCss, resolveUiTheme } from './theme';
 let keyHandler: ((e: KeyboardEvent) => void) | null = null;
 /** 当前打开的恢复窗口里，取消所有进行中的「检查」（关闭窗口时调用） */
 let activeCheckCancel: (() => void) | null = null;
+/** 4.27.0（R8）：恢复批次提升到模块级。批次在跑时用 TM 菜单重开窗口不能绕过“禁止关闭”并再起一批。 */
+let restoreBatchRunning = false;
+let restoreBatchAbort: AbortController | null = null;
 
 function closeDialog(): void {
   if (keyHandler) {
@@ -70,7 +75,14 @@ function el<K extends keyof HTMLElementTagNameMap>(
 }
 
 function openRestoreDialog(): void {
+  if (restoreBatchRunning) {
+    window.alert('恢复批次仍在执行，请等待完成；要中止剩余条目请刷新页面。');
+    return;
+  }
   closeDialog();
+  // 4.27.0（R13）：打开窗口时捕获窗口所属的凭据与归属；之后换 token 也把恢复/检查写回发起账号。
+  const windowToken = getToken();
+  const windowOwner = getStorageUserId();
 
   // 主题现场解析（每次打开一次）：用户可能在两次打开之间切了 light / dark
   const theme = resolveUiTheme();
@@ -168,6 +180,8 @@ function openRestoreDialog(): void {
   /** 批量检查的取消控制器（非 null = 检查批次正在运行，此时允许关闭窗口） */
   let batchAbort: AbortController | null = null;
   const activeCheckAborts = new Set<AbortController>();
+  /** 单行检查的“行级忙”集合：检查在途时禁止删除同一行（R9），直到检查结算（含取消/关窗）。 */
+  const activeRowChecks = new Set<string>();
   activeCheckCancel = () => {
     for (const controller of activeCheckAborts) controller.abort();
   };
@@ -437,7 +451,7 @@ function openRestoreDialog(): void {
     const remain = el(
       'span',
       { flex: '0 0 auto', fontSize: '12px', color: theme.fgMuted, minWidth: '56px', textAlign: 'right' },
-      `剩 ${formatRemaining(entry.remainingMs)}`,
+      entry.expired ? '已到期' : `剩 ${formatRemaining(entry.remainingMs)}`,
     );
 
     // 每行一个 star 按钮：单条直点，不必先勾选
@@ -452,15 +466,25 @@ function openRestoreDialog(): void {
       if (running) return;
       (one as HTMLButtonElement).disabled = true;
       status.textContent = `正在恢复 ${entry.name}…`;
-      void restoreOne({ repoId: entry.repoId, name: entry.name }).then((r) => {
+      void restoreOne({ repoId: entry.repoId, name: entry.name }, { credential: windowToken, owner: windowOwner }).then((r) => {
         if (r.ok) {
-          status.textContent = `✓ ${entry.name} 已恢复`;
-          removeRow(entry.repoId);
-        } else {
+          if (overlay.isConnected) {
+            status.textContent = `✓ ${entry.name} 已恢复`;
+            removeRow(entry.repoId);
+          }
+        } else if (overlay.isConnected) {
           status.textContent = `✗ ${entry.name}：${r.message || '恢复失败'}`;
           (one as HTMLButtonElement).disabled = false;
           // ADR 0003：失败一律 alert 一行文字（不隐藏按钮、不代替用户判断状态）
           window.alert(`恢复失败：${entry.name} —— ${r.message || '未知原因'}`);
+        } else {
+          console.warn(`[github-star-manager] 单条恢复失败（窗口已关闭）：${entry.name} —— ${r.message || '未知原因'}`);
+        }
+      }).catch((err: unknown) => {
+        console.warn('[github-star-manager] 单条恢复异常：', err);
+        if (overlay.isConnected) {
+          status.textContent = `✗ ${entry.name}：${err instanceof Error ? err.message : String(err)}`;
+          (one as HTMLButtonElement).disabled = false;
         }
       });
     });
@@ -519,10 +543,17 @@ function openRestoreDialog(): void {
     (del as HTMLButtonElement).type = 'button';
     del.addEventListener('click', () => {
       if (running) return;
+      if (activeRowChecks.has(entry.repoId)) {
+        window.alert('该仓库正在检查中，请等检查结束后再删除。');
+        return;
+      }
       if (!window.confirm(`删除异常仓库 ${entry.name}？\n其标签与备注也会一并删除，不可撤销。`)) return;
-      if (removeTombstones([entry.repoId]) > 0) {
+      if (removeTombstones([entry.repoId], windowOwner) > 0) {
         removeAbnormalRow(entry.repoId);
-        applyFilters({ keepPage: true });
+        // 4.27.0：窗口打开时的归属与当前不同 → 不拿当前账号的数据重画旧网格。
+        if (windowOwner === getStorageUserId()) applyFilters({ keepPage: true });
+      } else if (overlay.isConnected) {
+        window.alert('删除失败：本地存储写入未成功，异常条目未改动。请稍后重试。');
       }
     });
 
@@ -534,12 +565,14 @@ function openRestoreDialog(): void {
     }, '检查');
     (check as HTMLButtonElement).type = 'button';
     check.addEventListener('click', () => {
-      if (running) return;
+      if (running || activeRowChecks.has(entry.repoId)) return;
+      activeRowChecks.add(entry.repoId);
       (check as HTMLButtonElement).disabled = true;
+      (del as HTMLButtonElement).disabled = true;
       status.textContent = `正在检查 ${entry.name}…`;
       const abort = new AbortController();
       activeCheckAborts.add(abort);
-      void checkTombstone({ repoId: entry.repoId, name: entry.name }, { signal: abort.signal })
+      void checkTombstone({ repoId: entry.repoId, name: entry.name }, { signal: abort.signal, credential: windowToken, owner: windowOwner })
         .then((r) => {
           if (r.cancelled) {
             if (overlay.isConnected) (check as HTMLButtonElement).disabled = false;
@@ -548,7 +581,7 @@ function openRestoreDialog(): void {
           if (r.status === 'recovered') {
             if (overlay.isConnected) status.textContent = `✓ ${r.name} 已恢复访问并重新加星，已从异常列表移除`;
             removeAbnormalRow(entry.repoId);
-            applyFilters({ keepPage: true });
+            if (windowOwner === getStorageUserId()) applyFilters({ keepPage: true });
           } else if (overlay.isConnected) {
             status.textContent = `${r.status === 'still-abnormal' ? '✗' : '？'} ${entry.name}：${r.message}`;
             (check as HTMLButtonElement).disabled = false;
@@ -562,7 +595,14 @@ function openRestoreDialog(): void {
           status.textContent = `✗ ${entry.name}：${err instanceof Error ? err.message : String(err)}`;
           (check as HTMLButtonElement).disabled = false;
         })
-        .finally(() => activeCheckAborts.delete(abort));
+        .finally(() => {
+          activeCheckAborts.delete(abort);
+          activeRowChecks.delete(entry.repoId);
+          if (overlay.isConnected) {
+            (check as HTMLButtonElement).disabled = false;
+            (del as HTMLButtonElement).disabled = false;
+          }
+        });
     });
 
     row.append(cb, name, extra, check, del);
@@ -575,6 +615,10 @@ function openRestoreDialog(): void {
   function runDelete(ids: string[]): void {
     const live = ids.filter((id) => abnormalRows.has(id));
     if (live.length === 0) return;
+    if (live.some((id) => activeRowChecks.has(id))) {
+      window.alert('选中的仓库中有正在检查的条目，请等检查结束后再删除。');
+      return;
+    }
     const ok = window.confirm(
       `删除选中的 ${live.length} 个异常 Star 仓库？\n\n` +
         '· 仓库已无法访问，删除后不再出现在网格与恢复窗口；\n' +
@@ -582,10 +626,14 @@ function openRestoreDialog(): void {
         '· 操作不可撤销。\n\n确定删除吗？'
     );
     if (!ok) return;
-    const removed = removeTombstones(live);
-    for (const id of live) removeAbnormalRow(id);
-    status.textContent = `已删除 ${removed} 个异常仓库。`;
-    applyFilters({ keepPage: true });
+    const removed = removeTombstones(live, windowOwner);
+    if (removed > 0) {
+      for (const id of live) removeAbnormalRow(id);
+      status.textContent = `已删除 ${removed} 个异常仓库。`;
+      if (windowOwner === getStorageUserId()) applyFilters({ keepPage: true });
+    } else if (overlay.isConnected) {
+      window.alert('删除失败：本地存储写入未成功，异常条目未改动。请稍后重试。');
+    }
   }
 
   /**
@@ -595,6 +643,10 @@ function openRestoreDialog(): void {
    * 遇 401 / 限流 / 无凭证时提前停止后续。
    */
   function runCheck(ids: string[]): void {
+    if (activeRowChecks.size > 0) {
+      window.alert('有单行检查正在进行，请等它结束后再开始批量检查。');
+      return;
+    }
     const targets = ids
       .map((id) => abnormalRows.get(id)?.entry)
       .filter((e): e is TombstoneEntry => !!e);
@@ -624,6 +676,8 @@ function openRestoreDialog(): void {
     };
     void checkTombstones(targets, {
       signal: abort.signal,
+      credential: windowToken,
+      owner: windowOwner,
       onProgress: (done, total, result) => {
         if (result.status === 'recovered') {
           status.textContent = `${done}/${total} ✓ ${result.name} 已恢复访问并重新加星`;
@@ -636,7 +690,7 @@ function openRestoreDialog(): void {
       },
     }).then((summary) => {
       finish();
-      if (summary.recovered > 0) applyFilters({ keepPage: true });
+      if (summary.recovered > 0 && windowOwner === getStorageUserId()) applyFilters({ keepPage: true });
       // 关闭窗口等同于取消：不显示任何结果（已完成恢复的本地状态照常落盘）
       if (!overlay.isConnected) return;
       const stoppedText = summary.cancelled
@@ -674,6 +728,7 @@ function openRestoreDialog(): void {
 
   /** 批量恢复：严格串行、可取消、失败不自动重试（ADR 0003）。 */
   function runRestore(ids: string[]): void {
+    if (restoreBatchRunning) return;
     const targets = ids
       .map((id) => rows.get(id)?.entry)
       .filter((e): e is RestorableEntry => !!e);
@@ -682,12 +737,15 @@ function openRestoreDialog(): void {
     const ok = window.confirm(
       `将恢复 ${targets.length} 个仓库的 star。\n\n` +
         `· 逐个执行，每次间隔至少 1 秒，预计约 ${seconds} 秒完成；\n` +
-        `· 执行中可以点「取消执行」停住后续（已经恢复的不会回滚）；\n` +
+        `· 执行中可以点「取消执行」停住后续；当前尚未发出的排队条目也会撤销（已经发出的请求不会回滚）；\n` +
         `· 失败不会自动重试。\n\n确定开始吗？`
     );
     if (!ok) return;
 
     running = true;
+    restoreBatchRunning = true;
+    const abort = new AbortController();
+    restoreBatchAbort = abort;
     cancelToken.cancelled = false;
     btnStop.hidden = false;
     refreshButtons();
@@ -695,6 +753,9 @@ function openRestoreDialog(): void {
 
     void restoreMany(targets, {
       token: cancelToken,
+      signal: abort.signal,
+      credential: windowToken,
+      owner: windowOwner,
       onProgress: (done, total, result: RestoreOutcome) => {
         status.textContent = `${done}/${total} ${result.ok ? '✓' : '✗'} ${result.name}${
           result.ok ? '' : `：${result.message || '失败'}`
@@ -702,9 +763,7 @@ function openRestoreDialog(): void {
         if (result.ok) removeRow(result.repoId);
       },
     }).then((summary) => {
-      running = false;
-      btnStop.hidden = true;
-      refreshButtons();
+      if (!overlay.isConnected) return;
       const failedText = summary.failed.length > 0 ? `，失败 ${summary.failed.length} 个` : '';
       const cancelText = summary.cancelled ? '（已停止，部分未执行）' : '';
       status.textContent = `完成：成功 ${summary.succeeded}/${summary.total}${failedText}${cancelText}`;
@@ -712,15 +771,27 @@ function openRestoreDialog(): void {
         // 批量汇总也走 alert（ADR 0003 失败分支）：逐条列失败原因，3s 通知承载不了这个信息量
         const lines = summary.failed.map((f) => `· ${f.name}：${f.message || '失败'}`).join('\n');
         window.alert(`恢复完成：成功 ${summary.succeeded}/${summary.total}${cancelText}\n\n失败 ${summary.failed.length} 个：\n${lines}`);
-      } else {
+      } else if (overlay.isConnected) {
         pushNotice(`恢复完成：成功 ${summary.succeeded}/${summary.total}${cancelText}`, 'success');
       }
+    }).catch((err: unknown) => {
+      console.warn('[github-star-manager] 批量恢复异常：', err);
+      if (overlay.isConnected) {
+        status.textContent = `恢复失败：${err instanceof Error ? err.message : String(err)}`;
+      }
+    }).finally(() => {
+      if (restoreBatchAbort === abort) restoreBatchAbort = null;
+      restoreBatchRunning = false;
+      running = false;
+      btnStop.hidden = true;
+      if (overlay.isConnected) refreshButtons();
     });
   }
 
   (btnClose as HTMLButtonElement).addEventListener('click', () => requestClose());
   (btnStop as HTMLButtonElement).addEventListener('click', () => {
     cancelToken.cancelled = true;
+    restoreBatchAbort?.abort();
     status.textContent = '正在停止…（已发出的请求不会回滚）';
   });
   (btnCheckStop as HTMLButtonElement).addEventListener('click', () => {
@@ -750,8 +821,8 @@ function openRestoreDialog(): void {
   window.addEventListener('keydown', keyHandler);
 
   // 填充列表
-  for (const e of listRestorable()) bindRow(e);
-  for (const e of listTombstones()) bindAbnormalRow(e);
+  for (const e of listRestorable(Date.now(), windowOwner)) bindRow(e);
+  for (const e of listTombstones(windowOwner)) bindAbnormalRow(e);
   syncEmpty(restorable, rows.size === 0);
   syncEmpty(abnormal, abnormalRows.size === 0);
   refreshButtons();

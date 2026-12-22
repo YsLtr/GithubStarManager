@@ -6,3 +6,4 @@ export * as restore from '../../src/restore';
 export * as sync from '../../src/fullSync';
 export * as tombstone from '../../src/storage/tombstone';
 export * as tombstoneCheck from '../../src/tombstoneCheck';
+export * as identity from '../../src/storage/accountIdentity';

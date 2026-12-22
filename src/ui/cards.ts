@@ -6,6 +6,7 @@ import { syncCardAfterStarChange } from '../starCheck';
 import { setStarState, writeFailureMessage, type StarWriteOutcome } from '../starWrites';
 import { markRepoStarred, markRepoUnstarred } from '../storage/pendingDelete';
 import { getToken, notifyTokenIssue } from '../tokenConfig';
+import { getStorageUserId } from '../storage/tags';
 import { pushNotice } from './notifications';
 import { setViewStarOverride } from '../viewContext';
 import { escapeHtml, formatRelative } from '../utils';
@@ -144,22 +145,32 @@ export function createStarButtonForCached(card: HTMLElement, data: RepoData, isS
     if (inflight) return; // 已在执行：不支持中途撤销（请求已发出）
 
     const target = !btn.classList.contains('starred');
+    // 4.27.0：操作级捕获凭据与归属。排队/网络期间换 token 也仍用发起时的账号完成（R13）。
+    const credential = getToken();
+    const owner = getStorageUserId();
     setStarButtonVisual(btn, target); // 乐观翻转
 
     // 墓碑（4.22.0）：仓库已不可访问，写请求只会 404。取消 star 是纯本地动作 ——
     // 与普通 unstar 一样把元数据/标签/备注搬进 24h 宽限期（markRepoUnstarred 会剔除墓碑标记）。
     if (!target && data.tombstone) {
-      markRepoUnstarred(repoId, data);
-      setViewStarOverride(repoId, false);
-      syncCardAfterStarChange(repoId, false);
-      pushRestoreNotice(repoId, fullName, 'manual');
+      if (!markRepoUnstarred(repoId, data, owner)) {
+        // 纯本地动作失败：远端没变、本地也还在 star 状态 → 把乐观外观翻回去，避免下一次点击变成反向写远端。
+        setStarButtonVisual(btn, !target);
+        window.alert('取消 star 的本地保存未完成；请刷新后再试（下一次同步/打开会重新收敛）。');
+        return;
+      }
+      if (owner === getStorageUserId()) {
+        setViewStarOverride(repoId, false);
+        syncCardAfterStarChange(repoId, false);
+        pushRestoreNotice(repoId, fullName, 'manual', { token: credential, owner });
+      }
       return;
     }
 
     const handle = enqueueMutation<StarWriteOutcome>({
       key: repoTargetKey(requestTarget),
       label: fullName,
-      run: () => setStarState(getToken(), requestTarget, target),
+      run: () => setStarState(credential, requestTarget, target),
     });
     if (!handle) {
       setStarButtonVisual(btn, !target);
@@ -191,16 +202,33 @@ export function createStarButtonForCached(card: HTMLElement, data: RepoData, isS
       // 成功：先落本地权威数据（宽限期备份进出），再刷新卡片
       data.name = outcome.target.fullName;
       requestTarget.fullName = outcome.target.fullName;
-      if (repoId) {
-        if (target) markRepoStarred(repoId, outcome.target.fullName);
-        // unstar 时把卡片数据一并交出去：他人页上新 star 过（只在内存覆盖里）的仓库不在整表缓存，
-        // 少了这份数据就没东西可备份，标签会永远留在活区（详见 markRepoUnstarred 的注释）
-        else markRepoUnstarred(repoId, data);
-        // 他人页：把本次写入的结果记进视图内存，供后续重渲染沿用（非他人页是 no-op）
-        setViewStarOverride(repoId, target);
+      // 4.27.0：存储目标用远端解析出的数字 ID（即使卡片来自名称键回退/他人页投影）。
+      // 卡片 DOM/视图覆盖仍用卡片自己的 repoId；旧的名称键 cache/pending 由 markRepo* 合并清掉。
+      const storageId = outcome.target.repoId || repoId;
+      if (storageId) {
+        // 本地提交会返回是否成功；远端已改而本地没写成时不能静默（数据仍安全，
+        // 但必须提醒用户并由下一次同步收敛）。unstar 时把卡片数据一并交出去：他人页上新 star 过
+        // （只在内存覆盖里）的仓库不在整表缓存，少了这份数据就没东西可备份。
+        const localOk = target
+          ? markRepoStarred(storageId, outcome.target.fullName, repoId !== storageId ? repoId : undefined, owner)
+          : markRepoUnstarred(storageId, data, owner, repoId !== storageId ? [repoId] : []);
+        if (!localOk) {
+          window.alert(
+            `${target ? '加星' : '取消 star'}已在远端生效，但本地保存未完成；` +
+              '下次同步/重新打开页面时会自动收敛，未完成的部分不会丢。'
+          );
+          return;
+        }
       }
-      syncCardAfterStarChange(repoId, target);
-      if (!target) pushRestoreNotice(repoId, outcome.target.fullName, 'manual');
+      // 归属已切换时不拿当前账号的数据去重画旧卡片（数据已写回发起账号的键；下次进页/同步对齐）。
+      if (owner === getStorageUserId()) {
+        if (repoId) {
+          // 他人页：把本次写入的结果记进视图内存，供后续重渲染沿用（非他人页是 no-op）
+          setViewStarOverride(repoId, target);
+        }
+        syncCardAfterStarChange(repoId, target);
+        if (!target) pushRestoreNotice(storageId, outcome.target.fullName, 'manual', { token: credential, owner });
+      }
     });
   });
 

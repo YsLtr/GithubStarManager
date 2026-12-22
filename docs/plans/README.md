@@ -9,6 +9,8 @@
 | 文件 | 主题 |
 |---|---|
 | [`2026-10-06-id-first-api-targets.md`](2026-10-06-id-first-api-targets.md) | API 请求目标以数字 ID 为主：调查与修改计划 |
+| [`2026-12-16-tombstone-manual-check.md`](2026-12-16-tombstone-manual-check.md) | 4.26.0：异常仓库手动检查（D41，issue #5 后续） |
+| [`2026-12-22-robustness-hardening.md`](2026-12-22-robustness-hardening.md) | 4.27.0：中断/崩溃鲁棒性加固（D42） |
 
 ## 归档（`archive/2026/`）
 

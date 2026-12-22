@@ -302,7 +302,7 @@ GitHub API (PAT)                                GitHub DOM（无缓存 / 详情�
 
 ## 5. 存储模型
 
-脚本用 `GM_setValue` / `GM_getValue` 持久化，键名集中在 `src/constants.ts` 的 `STORAGE_KEYS`。
+脚本用 `GM_setValue` / `GM_getValue` 持久化，键名集中在 `src/constants.ts` 的 `STORAGE_KEYS`。`gm.ts`（4.27.0 / D42）：用哨兵判断 GM 缺键（合法 `{}` 不再被旧镜像复活）；LS 镜像是**每键信封** `{__gsmMirror:1, dirty, value}`（dirty 与值同一个 LS 键）；GM 写失败/缺席写 dirty 镜像，读取优先 dirty 并回写；GM 成功清 dirty；GM+LS 双失败保留旧镜像；GM 读失败不拿 LS 覆盖 GM；敏感键永不读写镜像；`gmSet`/`save*` 返回写入结果，关键调用方（编辑器/导入/Token）失败可见。
 
 ### `stars_repo_cache`
 
@@ -394,13 +394,21 @@ GitHub API (PAT)                                GitHub DOM（无缓存 / 详情�
 
 ### `stars_account_identity`
 
-**4.18.0 起它有两个身份**：① Token 归属校验的身份缓存（4.11.0）；② **标签 / 备注 / 宽限期备份的归属取值来源**
+**4.18.0 起它有两个身份**：① Token 归属校验的身份缓存（4.11.0）；② **标签 / 备注 / 宽限期备份的归属取值来源**（4.27.0 起：跨 await 的操作使用操作开始时捕获的 owner，不再在每一步重新取当前归属）
 （`getTokenIdentitySync()`，**同步**读，见 D33 / ADR 0010）。形态 `{ [凭证指纹]: { id, login } }`；指纹是 token 字符串的
 **FNV-1a 32 位**哈希（内联实现，刻意不用 `crypto.subtle`——它要求 secure context 且在脚本沙箱的可用性未验证；
 实现位于 `storage/accountIdentity.ts`），**不存 token 明文**。命中即零请求；只在 `GET /user` 成功时写入（失败不写）。
 
 ⚠️ **它不是安全边界**：只是「曾经见过这份凭证」的本地缓存，能读写 GM 存储的人可以伪造它 ⇒ **任何判定类用途都不得依赖它**
 （见 ADR 0010「已接受的后果」第 2 条）。见 ADR 0007 / 0010 / §6「Token 归属校验」。
+
+### `stars_import_state`
+
+导入进行中标记（4.27.0）：`{ userId, startedAt }`。非 null = 上次导入开始但未确认完成；下次 Stars 页初始化时消费并提示重导。不属于导出包格式、不参与导入合并。
+
+### localStorage 镜像信封（仅内部；4.27.0）
+
+非敏感键在 `localStorage` 的 `github-star-manager::<key>` 里存 `{ __gsmMirror: 1, dirty, value }`（旧裸值按 `dirty=false` 兼容）。`dirty=true` 表示这份镜像比 GM 新（上次 GM 写失败/缺席）；`gmGet` 优先读它并尝试补写 GM。写序：先 dirty 镜像 → GM → 成功清 dirty；gmSet 双通道失败时保留旧镜像。敏感键（`github_pat`）永不进镜像。
 
 ### `stars_account_banner_dismissed`
 
@@ -470,17 +478,33 @@ GitHub API (PAT)                                GitHub DOM（无缓存 / 详情�
 
 ### 待删除区宽限期
 
-unstar 时数据不立即删除，而是移入 `stars_pending_delete_<归属id>` 并记录 `unstarredAt`；24 小时内重新 star，数据、标签和备注自动恢复。超期条目在下次脚本加载时由 `cleanupExpiredUnstarred()` 清理。
+unstar 时数据不立即删除，而是移入 `stars_pending_delete_<归属id>` 并记录 `unstarredAt`；24 小时内重新 star，数据、标签和备注自动恢复。**4.27.0 / D42 起，24h 到期 ≠ 立即删除**：加载时只做“重复安全”清理（cache 非墓碑且数据可并回活区）；完整删除只在**成功且内容有变化的同步之后**（`cleanupExpiredUnstarred({ confirmed: true, owner })`）；全 304 不算确认，无 Token/同步失败不删。过期未确认条目仍在恢复窗口显示（`expired`），名称键（合法的 `owner/repo`）不自动删除。详见下方「中断/崩溃下的本地数据交接」。
 
 **4.17.0 起有两个写入者，共用同一份存储**：
 
 - `markRepoUnstarred()`（用户在本脚本里取消 star）：删缓存条目、清空活区、把标签/备注搬进备份。
-- `addPendingFromImport()`（**导入路径专用**，4.17.0 新增）：把「本地确认未 star / 无法确认」的仓库及其标签/备注放进宽限期。**不复用上面那个**（导入没有「删缓存、清活区」的前提）。三条纪律（与活区**同一条胜负规则**，用户 2026-10-05 裁定：导入的内容更新，理应覆盖）：**空不覆盖非空**（包内为空/缺省 ⇒ 保留已有 `_tags`/`_note`/`name`）、**非空整体替换**（包内非空即覆盖该字段，**不是并集**；**`name` 除外** —— 已有名字优先，见下条）、**不重置** `unstarredAt`（不用导入给即将到期的备份续命）；**已有条目已超期时按「不存在」处理**（否则合并出来的条目「出生即超期」—— 纪律 2 保留的 `unstarredAt` 已过 ⇒ 数据既不在恢复窗口也不在卡片上，等于写进谁也读不到的地方；**不是**因为收尾会跑 `cleanupExpiredUnstarred()`，它只在 `ensureStarsSetup()` 与仓库详情页跑）。
+- `addPendingFromImport()`（**导入路径专用**，4.17.0 新增）：把「本地确认未 star / 无法确认」的仓库及其标签/备注放进宽限期。**不复用上面那个**（导入没有「删缓存、清活区」的前提）。三条纪律（与活区**同一条胜负规则**，用户 2026-10-05 裁定：导入的内容更新，理应覆盖）：**空不覆盖非空**（包内为空/缺省 ⇒ 保留已有 `_tags`/`_note`/`name`）、**非空整体替换**（包内非空即覆盖该字段，**不是并集**；**`name` 除外** —— 已有名字优先，见下条）、**不重置** `unstarredAt`（不用导入给即将到期的备份续命）；**已有条目已超期时按「不存在」处理**（否则合并出来的条目「出生即超期」—— 纪律 2 保留的 `unstarredAt` 已过 ⇒ 数据既不在恢复窗口也不在卡片上，等于写进谁也读不到的地方）。**4.27.0 起恢复窗口不再按墙钟隐藏过期项**，但导入合并仍沿用本条的 D39 规则（未改）。
 
 **移出宽限区的既有路径**：下一次成功同步发现「远端已 star」⇒ `fullSync` 的分支 B 调 `markRepoStarred()`（标签/备注抄回活区 + 条目写回 `stars_repo_cache` + 删除本条），紧跟 `saveRepoData(patch)` 用**远端**元数据补齐 —— 导入产生的条目**没有描述性元数据**（导出包不再带；它只有一个名字 `data.repoNames`，用于让恢复能发出写请求），其余全靠这一步补。
 **4.19.0 起手动恢复可以只有数字 ID**：执行时解析当前名称，远端成功后才还原数据。
 `repoNames` 用于展示和缺 ID 时的名称降级；旧包缺名字也不再因此被拒绝。
 ID 不可见、名称复用到不同 ID、或目标完全缺失时明确失败，保留备份。详见 ADR 0011。
+
+### 中断/崩溃下的本地数据交接（4.27.0 / D42）
+
+`storage/pendingDelete.ts` 是合并/收敛规则的**唯一实现**：
+
+- **写序**：恢复 = 先并集补齐活区 → 写 cache → 最后删 pending；unstar = 写 pending（含合并）→ 删 cache → 清活区；任何方向不先删唯一副本。
+- **合并**（用户裁定 pending 优先 + 并集）：标签去重并集（pending 在前）；备注并集（一方为空取另一方、一方包含另一方取超集、两个不同非空文本用空行连接）；`unstarredAt` 不因合并重置。
+- **`reconcilePending()`**：加载时收敛；同步 C 段与清理路径用同一合并规则就地收敛 `cache+pending`：cache 非墓碑 → 并集补活区、保留 pending；cache 是墓碑 → pending 优先删灰卡；cache 无 → 活区并入 pending 后清空（孤儿）。全量同步 B/C 用 `findPendingKey` 同时支持数字键与名称键（B 按 fullName，C 补活区并删 pending）；卡片成功提交用解析出的数字 ID，`markRepoStarred`/`markRepoUnstarred` 会把名称键 cache/pending 并入数字键（旧名称键 cache 的整表同步归一未做，列为残余）。
+- **`markRepoStarred`** 不覆盖 cache 已有元数据、只刷新名称并清旧墓碑；`markRepoUnstarred` 不再无条件覆盖既有 pending（空不覆盖非空、保留未过期计时）。
+- **恢复写前确认** `restoreOne` 要求 pending 仍在；已清理的旧通知/旧窗口不会再发远端加星。
+- **操作级凭据/归属**（D42，4.27.0）：卡片、恢复窗口/逐条/批量、通知恢复、异常检查、导入、同步、删除异常在操作开始时、编辑器在渲染时捕获 `{ token, owner }`，之后换 token 仍用旧凭据/旧归属完成；存储函数接受显式 owner。归属切换后不拿当前账号数据重画旧卡片。
+- **恢复批次**：`restoreMenu` 模块级 `restoreBatchRunning`，批次运行中 TM 菜单重开窗口被拒绝；单行检查行级 busy 禁删；批量恢复 `AbortSignal` 会撤销排队中条目（已发出不回滚）。
+- **`pagehide`**：编辑器存在期间（`armPressTracking`）注册，离开页面时 `commitInlineEditors()`；随 `disarmPressTracking` 解绑（D18）。
+- **旧操作重画**：卡片/编辑器/恢复窗口检查删除/同步简报与重绘先判 owner 是否仍为当前；编辑器按渲染时捕获的 owner 重画自己的卡片。
+- **其余**：`cleanupExpiredUnstarred()` 返回是否改了 pending/活区，同步清理后计入重绘；`restoreOne` 队列内部异常不再报“已取消排队”；墓碑卡本地失败回滚乐观外观；墓碑检查本地清墓碑写盘失败保持行并提示；导入 marker 在无归属会话不消费。
+- **写请求/身份查询**：`starWrites` 20s deadline（覆盖响应体）；`/user` 身份查询 20s deadline（覆盖 JSON 响应体，配置按钮与账号单飞不会永久挂住）。
 
 ### 外部 unstar 检测
 
@@ -566,6 +590,8 @@ ID 不可见、名称复用到不同 ID、或目标完全缺失时明确失败�
 `stars_pending_delete_<归属id>` **这个键本身**（4.23.0 起其内容以 `data.grace` 的形式随包走，但仍是**一次性搬运**，不在目标机保留同一份键）。
 合并语义与拒绝路径见 `docs/adr/0001-export-import-format.md`。
 
+**4.27.0（D42）导入事务化**：`applyImportPackage` 先在内存规划出 tags/notes/pending/cache 四张最终 map，再**每键只写一次**（pending → tags → notes → cache）；写前落 `stars_import_state` 标记（成功清空；失败保留，下次 Stars 页 setup 消费并提示重导；当前归属为空时不消费别人的 marker）。墓碑段检查本地 pending（数字键或可确认名称键），有则跳过墓碑；导入互斥（`importBusy`）；无缓存预同步若已有同步在跑会先等它结束（`isSyncRunning`/`waitForCurrentSync`）；**确认时捕获 `pkg.user.id` 与 token，预同步/写入都用它们**（换 token 后仍为发起账号）；写归属取 `pkg.user.id`；`GM_download` 接 `onerror`；导出整体 try/catch。`data.grace` 仍只导出未过期条目（0016 未改）。
+
 **导入默认不自动同步**（4.9.0，`docs/adr/0005-no-auto-sync-after-import.md`，推翻 `0001` 原段落）：导入是数据搬运，落盘即完成，是否拉远端由用户自己决定（标题行 Sync / TM 菜单）。收尾只做「Stars 页且网格已存在时重绘」。
 
 **4.17.0 的两处收窄**（ADR 0005 已追加修订段）：① **唯一例外** —— 本机还没有整表缓存（`hasApiData()` 为假）时，导入**前**先自动同步一次（同步失败不阻断导入）；② 分派取代了旧的「导入后等同步判外部取关」：导入时**本地整表缓存里没有**的仓库，其标签/备注**直接进 24h 宽限期**（`addPendingFromImport`，见 `### 待删除区宽限期`），不再走「外部取关」管线，也不再留在活区。下一次成功同步发现「远端已 star」时由 `fullSync` 分支 B 自动移出宽限期并补元数据。
@@ -582,7 +608,7 @@ ID 不可见、名称复用到不同 ID、或目标完全缺失时明确失败�
 
 ### 详情页（4.9.0：只清扫，不监听）
 
-仓库详情页分支只做**一件事**：`cleanupExpiredUnstarred()`（宽限期到期清扫）后提前返回。4.9.0 删除了 `watchRepoStarState()` 与旧版 `form[action$="/unstar"]` 监听（决策 D17）：**星状态真相只由整表同步判定，与用户从哪个页面点的无关**，详情页也不再触碰 GitHub 拥有的 star 按钮 DOM。详情页仍会显示同步简报（TM 菜单手动同步时）。
+仓库详情页分支只做**一件事**：`reconcilePending()` + `cleanupExpiredUnstarred()`（只做重复安全清理/收敛）后提前返回；完整删除只在成功且内容有变化的同步后。4.9.0 删除了 `watchRepoStarState()` 与旧版 `form[action$="/unstar"]` 监听（决策 D17）：**星状态真相只由整表同步判定，与用户从哪个页面点的无关**，详情页也不再触碰 GitHub 拥有的 star 按钮 DOM。详情页仍会显示同步简报（TM 菜单手动同步时）。
 
 4.8.0 删除了「详情页提取元数据写缓存」（原 extract.ts）：它写的字段（name/desc/stars/forks）API 全覆盖，而它独有的时间字段是脏数据源——DOM 第一个 `<relative-time>` 与 API 语义不一致（曾互相覆写 `updatedAt`），缓存的相对时间文本（`updated`）永不刷新。**详情页访问不再提前刷新缓存**，元数据一律等同步。
 
@@ -610,7 +636,7 @@ ID 不可见、名称复用到不同 ID、或目标完全缺失时明确失败�
 其余状态 ⇒ 本轮不动；交集 → 回填 `starredAt` + 元数据刷新 + **存在墓碑则清墓碑**（只对正文页条目做元数据刷新，
 切片条目 304 证明未变则不写不数；`updated` 展示文本保留旧值）。
 
-**完整性红线**：任何不完整信号（分页中断、解析失败、超 200 页上限、速率余量 <10）都抛错、catch 不改任何数据 —— 半张表会把未拉到的页全判 unstar。
+**完整性红线**：任何不完整信号（分页中断、解析失败、超 200 页上限、速率余量 <10）都抛错、catch 不改任何数据 —— 半张表会把未拉到的页全判 unstar。**4.27.0 起**：网络/核对阶段的失败仍不写；提交阶段的本地写失败会抛错（可能已落盘前几条）—— catch 文案不再声称“未改动任何数据”，下一轮同步收敛。meta 紧贴 cache 写入（先于通知/重绘）；`buildLocalSlices` 排除墓碑（否则 hybrid 304 会误清墓碑）。
 
 **波次并发**：`runWaves()` —— `WAVE_CONCURRENCY = 6`（官方容忍区间上限，基线 N 页 + 尾页恰好一波到齐）、发波间隔 ≥ `WAVE_GAP_MS = 1000ms`。任一任务失败 → `AbortController` 中止在途 + 停波，`pickRealError()` 滤掉主动 abort 的 AbortError。
 

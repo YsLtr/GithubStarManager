@@ -1,4 +1,4 @@
-import { gmGet, gmSet } from '../gm';
+import { gmGet, gmSet, type GmWriteResult } from '../gm';
 import { STORAGE_KEYS } from '../constants';
 import { getViewerId } from '../pageScope';
 import { fingerprint, getTokenIdentitySync } from './accountIdentity';
@@ -63,19 +63,31 @@ function tagsKey(userId: string): string {
   return STORAGE_KEYS.tagsPrefix + userId;
 }
 
-/** 读取当前账号的全部标签。取不到隔离 id（登出 / meta 变更）⇒ 返回空表，**不**回落旧键 */
-export function loadAllTags(): TagMap {
-  const userId = getStorageUserId();
+/** 读取全部标签。`owner` 可显式指定（4.27.0：跨 await 的操作使用开始时捕获的归属）。
+ *  取不到隔离 id（登出 / meta 变更）⇒ 返回空表，**不**回落旧键 */
+export function loadAllTags(owner?: string): TagMap {
+  const userId = owner ?? getStorageUserId();
   if (!userId) return {};
   return gmGet<TagMap>(tagsKey(userId), {});
 }
 
-/** 覆盖写入单个仓库的标签；空数组等价于删除。取不到隔离 id ⇒ no-op（不写旧键） */
-export function saveTags(repoId: string, tagsArray: string[]): void {
-  const userId = getStorageUserId();
+/** 覆盖写入当前账号的整张标签表（导入用它把同一 key 的多次改写合并成一次写）。 */
+export function saveAllTags(all: TagMap, owner?: string): GmWriteResult {
+  const userId = owner ?? getStorageUserId();
+  if (!userId) {
+    console.warn('[github-star-manager] 取不到归属账号，已跳过整表标签写入（避免写进无隔离的旧键）');
+    return { ok: false, gm: false, ls: false };
+  }
+  return gmSet(tagsKey(userId), all);
+}
+
+/** 覆盖写入单个仓库的标签；空数组等价于删除。取不到隔离 id ⇒ no-op（不写旧键）。
+ *  返回底层写入结果（4.27.0）：调用方（编辑器 / 导入 / 宽限期交接）必须能知道是否真的落盘。 */
+export function saveTags(repoId: string, tagsArray: string[], owner?: string): GmWriteResult {
+  const userId = owner ?? getStorageUserId();
   if (!userId) {
     console.warn('[github-star-manager] 取不到归属账号（无 token 身份且取不到登录者），已跳过标签写入（避免写进无隔离的旧键）');
-    return;
+    return { ok: false, gm: false, ls: false };
   }
   const key = tagsKey(userId);
   const all = gmGet<TagMap>(key, {});
@@ -84,12 +96,12 @@ export function saveTags(repoId: string, tagsArray: string[]): void {
   } else {
     all[repoId] = tagsArray;
   }
-  gmSet(key, all);
+  return gmSet(key, all);
 }
 
 /** 读取单个仓库的标签 */
-export function getTags(repoId: string): string[] {
-  return loadAllTags()[repoId] || [];
+export function getTags(repoId: string, owner?: string): string[] {
+  return loadAllTags(owner)[repoId] || [];
 }
 
 

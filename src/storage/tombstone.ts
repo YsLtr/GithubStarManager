@@ -27,8 +27,7 @@ export function markRepoTombstone(repoId: string, status: number): boolean {
   const entry = cache[repoId];
   if (!entry || entry.tombstone) return false;
   entry.tombstone = { at: Date.now(), status };
-  saveRepoCache(cache);
-  return true;
+  return saveRepoCache(cache).ok;
 }
 
 /**
@@ -43,15 +42,14 @@ export function clearRepoTombstone(repoId: string, fullName?: string): boolean {
   if (!entry?.tombstone) return false;
   delete entry.tombstone;
   if (fullName && entry.name !== fullName) entry.name = fullName;
-  saveRepoCache(cache);
-  return true;
+  return saveRepoCache(cache).ok;
 }
 
 /** 列出全部墓碑，最近判定的排前面 */
-export function listTombstones(): TombstoneEntry[] {
+export function listTombstones(owner?: string): TombstoneEntry[] {
   const cache = loadRepoCache();
-  const tags = loadAllTags();
-  const notes = loadAllNotes();
+  const tags = loadAllTags(owner);
+  const notes = loadAllNotes(owner);
   const out: TombstoneEntry[] = [];
   for (const repoId in cache) {
     const data: RepoData = cache[repoId];
@@ -74,17 +72,30 @@ export function listTombstones(): TombstoneEntry[] {
  * 删除墓碑（不传 = 全部）。**连同标签与备注一起删**：留着会变成没有任何入口的孤儿数据，
  * 却仍随导出包走。返回实际删除条数。
  */
-export function removeTombstones(repoIds?: string[]): number {
+export function removeTombstones(repoIds?: string[], owner?: string): number {
   const cache = loadRepoCache();
   const ids = repoIds ?? Object.keys(cache).filter((id) => !!cache[id].tombstone);
-  let removed = 0;
+  const removedIds: string[] = [];
   for (const id of ids) {
     if (!cache[id]?.tombstone) continue;
     delete cache[id];
-    if (getTags(id).length > 0) saveTags(id, []);
-    if (getNote(id)) saveNote(id, '');
-    removed += 1;
+    removedIds.push(id);
   }
-  if (removed > 0) saveRepoCache(cache);
-  return removed;
+  if (removedIds.length === 0) return 0;
+  // 4.27.0（R12）：先删卡片（cache）并落盘，再清标签/备注。中途失败/崩溃只会留下“隐形的孤儿数据”，
+  // 不会出现“灰卡还在但标签/备注已经没了”的可见半成品；孤儿数据可由后续删除/重导清理。
+  if (!saveRepoCache(cache).ok) {
+    console.error('[github-star-manager] 删除异常仓库：缓存写盘失败，本次未清理任何标签/备注');
+    return 0;
+  }
+  for (const id of removedIds) {
+    // 继承窗口打开时的归属；换 token 后删除仍清理发起账号的数据（R13）。
+    if (getTags(id, owner).length > 0 && !saveTags(id, [], owner).ok) {
+      console.warn(`[github-star-manager] 删除异常仓库后清理标签失败（${id}），已留在活区`);
+    }
+    if (getNote(id, owner) && !saveNote(id, '', owner).ok) {
+      console.warn(`[github-star-manager] 删除异常仓库后清理备注失败（${id}），已留在活区`);
+    }
+  }
+  return removedIds.length;
 }

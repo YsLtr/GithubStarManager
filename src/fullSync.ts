@@ -35,7 +35,7 @@ import { applyFilters } from './filters';
 import { notifyTokenIssue } from './tokenConfig';
 import { getStorageUserId } from './storage/tags';
 import { pushRestoreNotice } from './restore';
-import { loadPendingDelete, markRepoStarred } from './storage/pendingDelete';
+import { cleanupExpiredUnstarred, findPendingKey, loadPendingDelete, markRepoStarred } from './storage/pendingDelete';
 import { pushNotice } from './ui/notifications';
 import { hasApiData, loadRepoCache, saveRepoCache, saveRepoData } from './storage/repoCache';
 import { markRepoTombstone } from './storage/tombstone';
@@ -75,6 +75,9 @@ const PROBE_COOLDOWN_MS = 60_000;
 /** 整表 TTL 兜底：ETag 只代表首页，中部变化可能长期 304 → 超时强制整表 */
 const FULL_SYNC_TTL_MS = 48 * 60 * 60 * 1000;
 let syncing = false;
+/** 当前同步结束（成功/失败都算）时兑现；供导入等需要“等一次已在进行中的同步”的调用方使用。 */
+let syncDonePromise: Promise<void> | null = null;
+let resolveSyncDone: (() => void) | null = null;
 let lastProbeAt = 0;
 let scanRemaining: number | null = null;
 
@@ -356,7 +359,9 @@ type ScanOutcome = ScanUnchanged | ScanSynced;
  * 同秒 starred_at 平局的跨页互换不追求逐条对位，由 runFullSync 的逐条核对兜底。
  */
 function buildLocalSlices(cache: RepoCache): RemoteStar[][] | null {
-  const entries = Object.entries(cache);
+  // 4.27.0：墓碑不在远端星标列表里（它的定义就是“远端没有”），绝不能进本地切片；
+  // 否则 hybrid 同步的 304 页会把它当成远端条目，C 段还会把墓碑清掉（实测缺陷，见审计报告 §8）。
+  const entries = Object.entries(cache).filter(([, e]) => !e.tombstone);
   if (entries.length === 0) return null;
   for (const [, e] of entries) {
     if (!e.starredAt) return null; // 阀门 A：缺 star 时间 → 排序模型失效
@@ -623,7 +628,7 @@ interface SyncReportInput {
  * - 无变化也弹「无变化（共 N 个 star）」；
  * - 每条外部取关**各弹一条带「恢复」按钮的通知**（逐条动作，不做「恢复全部」语义）。
  */
-function emitSyncReport(source: 'button' | 'auto', r: SyncReportInput): void {
+function emitSyncReport(source: 'button' | 'auto', r: SyncReportInput, creds?: { token?: string; owner?: string }): void {
   if (r.added === 0 && r.restored === 0 && r.unstarred === 0 && r.tombstoned === 0) {
     pushNotice(`同步完成：无变化（共 ${r.total} 个 star）`, 'info');
     // 元数据刷新只进控制台（ADR 0003 口径）
@@ -639,7 +644,7 @@ function emitSyncReport(source: 'button' | 'auto', r: SyncReportInput): void {
   // 有外部取关 = 数据有风险 → 用 danger 视觉并保持逐条可恢复；墓碑仓库不可恢复，用 warn；
   // 其余只是信息性更新。恢复入口在 TM 菜单「取消/异常的 Star 仓库」。
   pushNotice(text, r.unstarred > 0 ? 'danger' : r.tombstoned > 0 ? 'warn' : 'success');
-  for (const it of r.unstarredItems) pushRestoreNotice(it.repoId, it.name, 'report');
+  for (const it of r.unstarredItems) pushRestoreNotice(it.repoId, it.name, 'report', creds);
   if (source === 'auto') console.log('[github-star-manager] 自动同步产出变化，简报已弹出');
   if (r.refreshed > 0) console.log(`[github-star-manager] 同步：元数据刷新 ${r.refreshed} 条（不进简报）`);
 }
@@ -650,22 +655,42 @@ function emitSyncReport(source: 'button' | 'auto', r: SyncReportInput): void {
  * 4.20.0（D36）：「立即」让位于编辑会话 —— 卡片里有未提交的标签/备注草稿时，`applyFilters`
  * 会把整条重绘挂起到编辑结束（不是取消）。挂起期间网格保持旧画面，用户手上那一笔不被打断。
  */
-function rerenderAfterSync(changed: number): void {
+function rerenderAfterSync(changed: number, owner?: string): void {
   if (changed <= 0) return;
+  // 4.27.0：操作级 owner 已切换时不拿当前账号的数据重画旧同步的网格（缓存是全局的，重画会串标签）。
+  if (owner !== undefined && owner !== getStorageUserId()) return;
   if (!document.querySelector('.stars-grid-container')) return; // 不在网格视图（如详情页）
   applyFilters({ keepPage: true });
 }
 
-/** 手动/自动的共同入口；失败返回 null 且不改动任何数据 */
-export async function runFullSync(source: 'button' | 'auto'): Promise<SyncSummary | null> {
+/** 是否正在同步（跨导入流程判断用；仍然只在本标签页内生效）。 */
+export function isSyncRunning(): boolean {
+  return syncing;
+}
+
+/** 等待当前在途的同步结束（未在同步则立即完成）。不触发新同步。 */
+export function waitForCurrentSync(): Promise<void> {
+  return syncDonePromise ?? Promise.resolve();
+}
+
+/**
+ * 手动/自动的共同入口；失败返回 null 且不改动任何数据。
+ * `opts`（4.27.0）：调用方（导入预同步）可显式传入操作开始时的 token/owner，换 token 后仍为原账号同步。
+ */
+export async function runFullSync(
+  source: 'button' | 'auto',
+  opts: { token?: string; owner?: string } = {},
+): Promise<SyncSummary | null> {
   if (syncing) {
     // 并发丢弃**不改变状态**：另一次同步正在进行中，按钮正转着就是最准确的信号，
     // 把它改成 failed 反而会让转圈停下、谎报失败。旧代码在这里连日志都没有。
     console.log('[github-star-manager] P4 同步：已有一次同步在进行中，本次触发被忽略（不排队）');
     return null;
   }
-  let tok = getGitHubPat();
-  if (!tok && source === 'button') {
+  let tok = opts.token !== undefined ? opts.token : getGitHubPat();
+  // 4.27.0：操作级捕获归属。之后的提交/清理/accountId 都用它；中途换 token 不把数据写进新账号。
+  const owner = opts.owner ?? getStorageUserId();
+  if (!tok && source === 'button' && opts.token === undefined) {
     // 打开**配置横幅**（内联粘贴行 + 两条快速创建深链），而不是 window.prompt：
     // 原生 prompt 会阻塞整个页面主线程，且 prompt 式入口早已按用户更正撤除（见 index.ts
     // showSetupBanner 注释）；横幅是 ADR 0004 指定的配置入口。自动来源不弹，避免开页即打扰。
@@ -685,6 +710,7 @@ export async function runFullSync(source: 'button' | 'auto'): Promise<SyncSummar
   let failureReason: string | undefined;
 
   syncing = true;
+  syncDonePromise = new Promise<void>((resolve) => { resolveSyncDone = resolve; });
   setSyncState({ phase: 'running' });
   try {
     // 单遍扫描（4.0.8）：逐页 If-None-Match 一把梭——全 304 免额度早退；200 页收正文、
@@ -696,15 +722,20 @@ export async function runFullSync(source: 'button' | 'auto'): Promise<SyncSummar
       console.log(`[github-star-manager] ETag 304：${(storedMeta.etags ?? []).length} 页全部无变化（免额度），跳过整表比对`);
       // 修 304/200 交替：校验值发出去的就是服务端验证过的值，绝不从 304 响应头回读覆盖；
       const healedEt = storedMeta.etags?.map(normEtag);
-      gmSet(STORAGE_KEYS.fullSyncMeta, {
+      if (!gmSet(STORAGE_KEYS.fullSyncMeta, {
         ...storedMeta,
         ...(healedEt ? { etags: healedEt } : {}),
         ...(scan.nextTailEtag ? { tailEtag: scan.nextTailEtag } : {}),
         lastFullSyncAt: Date.now(),
-      });
+      }).ok) {
+        throw new Error('同步元数据写入失败，本轮未完成');
+      }
       // 无变化也弹（ADR 0003）：用户需要知道「同步确实跑过了」
       const total = storedMeta.count ?? 0;
-      pushNotice(`同步完成：无变化（共 ${total} 个 star）`, 'info');
+      if (owner === getStorageUserId()) pushNotice(`同步完成：无变化（共 ${total} 个 star）`, 'info');
+      // 4.27.0：unchanged 不算“远端确认过 pending 的归属”，只做重复安全清理（数据已在 cache/活区）；
+      // 过期且只存在于 pending 的条目继续保留，等下一次有内容变化的同步确认。
+      if (cleanupExpiredUnstarred({ owner })) rerenderAfterSync(1, owner);
       produced = { pages: 0, total, added: 0, restored: 0, unstarred: 0, tombstoned: 0, backfilled: 0 };
       return produced;
     }
@@ -748,37 +779,57 @@ export async function runFullSync(source: 'button' | 'auto'): Promise<SyncSummar
         continue;
       }
       path = result.target.fullName;
-      if (applyExternalUnstar(repoId, path)) {
+      if (applyExternalUnstar(repoId, path, owner)) {
         unstarred += 1;
         unstarredItems.push({ repoId, name: path.replace(/^\//, '') || repoId });
       }
     }
 
     // B. 远端有、本地无：宽限区内 = re-star 恢复；否则 = 新 star 建条目（切片条目必在缓存，天然不进这里）
-    const pending = loadPendingDelete();
+    let pending = loadPendingDelete(owner);
     let restored = 0;
     let added = 0;
     for (const it of remoteMap.values()) {
       if (cacheBefore[it.repoId]) continue; // 交集 → C
       const patch: Partial<RepoData> = { ...it.meta };
       if (it.starredAt) patch.starredAt = it.starredAt;
-      if (pending[it.repoId]) {
-        markRepoStarred(it.repoId);
-        saveRepoData(it.repoId, patch);
+      // 4.27.0：pending 可能挂在历史/他人页的名称键 —— findPendingKey 按数字 ID 或可确认的全名匹配。
+      const pendingKey = findPendingKey(pending, it.repoId, it.path);
+      if (pendingKey) {
+        // 先把备份并集写回活区/cache 并删除 pending；失败则不写远端元数据，保留 pending 等下一轮重试。
+        if (!markRepoStarred(it.repoId, it.path, undefined, owner)) {
+          throw new Error(`宽限期数据恢复失败（${it.repoId}），本轮同步未提交，下次重试`);
+        }
+        pending = loadPendingDelete(owner);
+        if (!saveRepoData(it.repoId, patch).ok) {
+          throw new Error(`恢复后的元数据写入失败（${it.repoId}），本轮同步未提交`);
+        }
         restored += 1;
       } else {
-        saveRepoData(it.repoId, patch);
+        if (!saveRepoData(it.repoId, patch).ok) {
+          throw new Error(`新增仓库缓存写入失败（${it.repoId}），本轮同步未提交`);
+        }
         added += 1;
       }
     }
 
     // C. 交集：回填 star 时间 + 元数据刷新（一次写盘）；切片条目缓存即现值（304 证明未变），跳过刷新不计数
     const cache = loadRepoCache();
+    let pendingC = loadPendingDelete(owner);
     let backfilled = 0;
     let refreshed = 0;
     for (const it of remoteMap.values()) {
       const entry = cache[it.repoId];
       if (!entry) continue;
+      // 4.27.0：已经回到远端列表的仓库若还有 pending（恢复提交中途崩溃/多键写道具的半完成态），
+      // 把备份并集写回活区并删 pending（与 B 的 markRepoStarred 同一实现）。缓存已存在时它不覆盖元数据。
+      if (findPendingKey(pendingC, it.repoId, it.path)) {
+        if (!markRepoStarred(it.repoId, it.path, undefined, owner)) {
+          throw new Error(`宽限期数据收敛失败（${it.repoId}），本轮同步未提交，下次重试`);
+        }
+        pendingC = loadPendingDelete(owner);
+        if (entry.name !== it.path) entry.name = it.path;
+      }
       // 仓库重新出现在星标里 ⇒ 已恢复可达，清墓碑（灰卡变回正常卡）；不碰标签/备注。
       if (entry.tombstone) { delete entry.tombstone; refreshed += 1; }
       if (it.starredAt && entry.starredAt !== it.starredAt) {
@@ -808,7 +859,9 @@ export async function runFullSync(source: 'button' | 'auto'): Promise<SyncSummar
         refreshed += 1;
       }
     }
-    saveRepoCache(cache);
+    if (!saveRepoCache(cache).ok) {
+      throw new Error('整表缓存写入失败，本轮同步未提交');
+    }
 
     const summary: SyncSummary = {
       pages: scan.pages,
@@ -819,41 +872,56 @@ export async function runFullSync(source: 'button' | 'auto'): Promise<SyncSummar
       tombstoned,
       backfilled,
     };
+    // 4.27.0：meta 紧贴 cache 写（仍在同一同步任务内），避免“数据已变、基线没写”或报告阶段抛错时不一致。
+    // 逐页 ETag 基线（304 页沿用旧校验值、正文页用响应值，剥 W/ 规范形）+ lastFullSyncAt + 总数
+    const outMeta: FullSyncMeta = { etags: scan.etags, lastFullSyncAt: Date.now(), count: scan.items.length };
+    // 归属账号（4.18.0）：记录「这份整表缓存是谁的列表」，**只写不判** —— 没有任何读门看它
+    // （见 types.ts 的 FullSyncMeta.accountId 注释；风险 14 的告警将来以它为依据）。
+    if (owner) outMeta.accountId = owner;
+    if (scan.nextTailEtag) outMeta.tailEtag = scan.nextTailEtag; // 尾页越界 etag（缺省=清空：尾页转正或整表兜底后新越界页待首探）
+    if (!gmSet(STORAGE_KEYS.fullSyncMeta, outMeta).ok) {
+      throw new Error('同步元数据写入失败，本轮未完成');
+    }
+    // 4.27.0：有内容变化的成功同步后，A/B/C 已处理远端仍存在的仓库；剩余过期 pending 即“远端确认未 star”，
+    // 可按 24h 规则删除。304 早退不在此列（它不构成对 pending 归属的确认）。
+    const cleaned = cleanupExpiredUnstarred({ confirmed: true, owner });
     console.log(
       `[github-star-manager] ★ P4 全量同步完成：${summary.total} 个 star / ${scan.pages} 页` +
         `（正文 ${scan.bodyPages} + 切片 ${scan.slicePages}）— 新增 ${added}、恢复 ${restored}、外部 unstar ${unstarred}、` +
         `异常仓库 ${tombstoned}、回填 star 时间 ${backfilled}、元数据刷新 ${refreshed}`
     );
-    document.querySelector('.gsm-setup-banner')?.remove(); // 同步成功即撤配置横幅（缓存已就绪）
-    emitSyncReport(source, {
-      total: summary.total,
-      added,
-      restored,
-      unstarred,
-      tombstoned,
-      refreshed,
-      unstarredItems,
-    });
-    // 有增删差异或可见元数据更新 → **立即重绘**网格（不问「是否刷新」）
-    rerenderAfterSync(added + restored + unstarred + tombstoned + backfilled + refreshed);
-    // 写元数据：逐页 ETag 基线（304 页沿用旧校验值、正文页用响应值，剥 W/ 规范形）+ lastFullSyncAt + 总数
-    const outMeta: FullSyncMeta = { etags: scan.etags, lastFullSyncAt: Date.now(), count: scan.items.length };
-    // 归属账号（4.18.0）：记录「这份整表缓存是谁的列表」，**只写不判** —— 没有任何读门看它
-    // （见 types.ts 的 FullSyncMeta.accountId 注释；风险 14 的告警将来以它为依据）。
-    const ownerId = getStorageUserId();
-    if (ownerId) outMeta.accountId = ownerId;
-    if (scan.nextTailEtag) outMeta.tailEtag = scan.nextTailEtag; // 尾页越界 etag（缺省=清空：尾页转正或整表兜底后新越界页待首探）
-    gmSet(STORAGE_KEYS.fullSyncMeta, outMeta);
+    // 4.27.0：归属在同步期间切换时，不把旧账号的简报/恢复通知/网格重绘打到新账号页面上
+    //（数据已写入发起账号；页面在下一次同步/进页时对齐）。
+    if (owner === getStorageUserId()) {
+      document.querySelector('.gsm-setup-banner')?.remove(); // 同步成功即撤配置横幅（缓存已就绪）
+      emitSyncReport(source, {
+        total: summary.total,
+        added,
+        restored,
+        unstarred,
+        tombstoned,
+        refreshed,
+        unstarredItems,
+      }, { token: tok, owner });
+      // 有增删差异或可见元数据更新 → **立即重绘**网格（不问「是否刷新」）
+      rerenderAfterSync(added + restored + unstarred + tombstoned + backfilled + refreshed + (cleaned ? 1 : 0), owner);
+    }
     const noEtag = scan.etags.filter((e) => !e).length;
     console.log(`[github-star-manager] ETag 基线：${scan.etags.length} 页已保存${noEtag ? `（${noEtag} 页响应缺 ETag 头，下次扫描直接整表）` : '（下次扫描逐页 304 免额度）'}`);
     produced = summary;
     return summary;
   } catch (err) {
     failureReason = err instanceof Error ? err.message : String(err);
-    console.error('[github-star-manager] ★ P4 全量同步失败（未改动任何数据）：', failureReason);
+    // 4.27.0：提交阶段的本地写失败可能已留下前几条变更（数据仍安全、由下一轮同步收敛），
+    // 不再声称“未改动任何数据”；网络/核对阶段的失败仍然是一个字节都没写。
+    console.error('[github-star-manager] ★ P4 全量同步失败（已落盘的部分保留，由下一轮同步收敛）：', failureReason);
     return null;
   } finally {
     syncing = false;
+    const done = resolveSyncDone;
+    resolveSyncDone = null;
+    syncDonePromise = null;
+    done?.();
     // 终态只在这里广播一次：正常返回、304 早退、抛错三条路径全覆盖。
     // 旧代码在 catch 里只写 console —— 失败对用户完全不可见（4.10.0 修正）。
     if (produced) lastSyncSummary = produced;

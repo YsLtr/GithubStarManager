@@ -1,4 +1,4 @@
-import { gmGet, gmSet } from '../gm';
+import { gmGet, gmSet, type GmWriteResult } from '../gm';
 import { STORAGE_KEYS } from '../constants';
 import type { FullSyncMeta, RepoCache, RepoData } from '../types';
 
@@ -29,14 +29,14 @@ export function loadRepoCache(): RepoCache {
   return gmGet<RepoCache>(STORAGE_KEYS.repoCache, {});
 }
 
-export function saveRepoCache(all: RepoCache): void {
-  gmSet(STORAGE_KEYS.repoCache, all);
+export function saveRepoCache(all: RepoCache): GmWriteResult {
+  return gmSet(STORAGE_KEYS.repoCache, all);
 }
 
 
 /** 合并写入单个仓库缓存 */
-export function saveRepoData(repoId: string, data: Partial<RepoData>): void {
+export function saveRepoData(repoId: string, data: Partial<RepoData>): GmWriteResult {
   const all = loadRepoCache();
   all[repoId] = Object.assign({}, all[repoId] || {}, data);
-  saveRepoCache(all);
+  return saveRepoCache(all);
 }

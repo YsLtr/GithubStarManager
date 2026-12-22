@@ -2,7 +2,7 @@ import { TRIANGLE_DOWN_SVG } from '../constants';
 import { getNativeFilterRow } from '../dom';
 import { filterState } from '../state';
 import { applyFilters, computeTagCandidates, hasAnyTags } from '../filters';
-import { getTags, saveTags } from '../storage/tags';
+import { getStorageUserId, getTags, saveTags } from '../storage/tags';
 import {
   armPressTracking,
   finishInlineEdit,
@@ -208,13 +208,14 @@ export interface TagRenderOptions {
 }
 
 /** 渲染单个卡片上的标签 pill + 内联新增输入框 */
-export function renderTags(tagsContainer: HTMLElement, opts: TagRenderOptions = {}): void {
+export function renderTags(tagsContainer: HTMLElement, opts: TagRenderOptions = {}, owner = getStorageUserId()): void {
   const repoId = tagsContainer.dataset.repoId || '';
   if (!repoId) return;
+  // 4.27.0：本轮渲染/编辑器所属的归属；之后换 token 仍写回发起账号（R13）。
   // 默认 true：本方自己的页逐字沿用既有行为（筛选联动 + 保存后刷新候选）
   const filterToggle = opts.filterToggle !== false;
 
-  const tags = getTags(repoId);
+  const tags = getTags(repoId, owner);
   // 同 `ui/notes.ts`：清空会摘掉可能正在聚焦的输入框，而 blur 在**摘除之前**就派发
   // （isConnected 仍为 true）⇒ 脚本自己发起的重绘不算用户提交，否则草稿写回活区、
   // 且只读卡片上的「点击进编辑」监听会被重新绑上。
@@ -242,11 +243,15 @@ export function renderTags(tagsContainer: HTMLElement, opts: TagRenderOptions = 
     del.textContent = '×';
     del.addEventListener('click', (e) => {
       e.stopPropagation();
-      const current = getTags(repoId);
+      const current = getTags(repoId, owner);
       current.splice(idx, 1);
-      saveTags(repoId, current);
-      renderTags(tagsContainer, opts);
-      if (filterToggle) {
+      const saved = saveTags(repoId, current, owner);
+      if (!saved.ok) {
+        window.alert('标签删除保存失败：本地存储写入未成功，标签未改动，请稍后重试。');
+        return;
+      }
+      renderTags(tagsContainer, opts, owner);
+      if (filterToggle && owner === getStorageUserId()) {
         // applyFilters 会按需创建/收窄/撤条（4.3.5 删冗余直调）；保存标签不改变筛选条件 ⇒ keepPage
         applyFilters({ keepPage: true });
       }
@@ -282,21 +287,27 @@ export function renderTags(tagsContainer: HTMLElement, opts: TagRenderOptions = 
       if (isInlineCommitSuppressed()) return;
       // 真正被摘掉（异步移除、卡片整体销毁）的不落盘：外部取关后活区该为空。
       if (!input.isConnected) return;
-      finished = true;
       const val = input.value.trim();
-      const current = getTags(repoId);
+      const current = getTags(repoId, owner);
       const added = val !== '' && !current.includes(val);
       if (added) {
         current.push(val);
-        saveTags(repoId, current); // 落盘同步做（这一下点击可能立刻导航走）
+        // 4.27.0：写盘失败保留编辑态与草稿；成功后才算 finished（否则 blur 再次触发时无法重试）。
+        const saved = saveTags(repoId, current, owner); // 落盘同步做（这一下点击可能立刻导航走）
+        if (!saved.ok) {
+          window.alert('标签保存失败：本地存储写入未成功，草稿仍保留在输入框里，请稍后重试。');
+          input.focus();
+          return;
+        }
       }
+      finished = true;
       // 换 DOM 的部分推迟到这次手势之后：在按下与松开之间重画会把用户正点的那个节点换掉，
       // 那一击的 click 就没了（连 click 都不派发），见 inlineEdit.ts 的长注释。
       finishInlineEdit(() => {
         if (!tagsContainer.isConnected) return;
         if (added) {
-          renderTags(tagsContainer, opts);
-          if (filterToggle) {
+          renderTags(tagsContainer, opts, owner);
+          if (filterToggle && owner === getStorageUserId()) {
             // 新标签入库后 applyFilters→refreshTagFilterBar 会建条/收窄（4.3.5 删冗余直调）；条件未变 ⇒ keepPage
             applyFilters({ keepPage: true });
           }

@@ -16,13 +16,14 @@
 // 不带就是永久丢失（墓碑还丢描述/语言/star 数，卡片复现不出来）；而它们本来也**不会**由同步重建
 // （墓碑不会出现在远端星标列表里，宽限期仓库同理）。两段都只在非空时才写入包（旧包形状不变）。
 // 1.x 的旧包仍可能带 `data.repoCache`：**校验它、但内容一律忽略**（不再写入缓存）。
-import { EXPORT_KIND, EXPORT_SCHEMA_VERSION, GRACE_PERIOD } from '../constants';
-import { loadAllNotes, saveNote } from './notes';
-import { addPendingFromImport, loadPendingDelete, restorePendingFromExport } from './pendingDelete';
+import { EXPORT_KIND, EXPORT_SCHEMA_VERSION, GRACE_PERIOD, STORAGE_KEYS } from '../constants';
+import { loadAllNotes, saveAllNotes } from './notes';
+import { findPendingKey, loadPendingDelete, planAddPendingFromImport, planRestorePendingFromExport, savePendingDelete } from './pendingDelete';
 import { hasApiData, loadRepoCache, saveRepoCache } from './repoCache';
-import { getStorageUserId, loadAllTags, saveTags } from './tags';
+import { getStorageUserId, loadAllTags, saveAllTags } from './tags';
 import type { RepoCache, RepoData, TagMap } from '../types';
 import { repoFullName } from '../api/repoTarget';
+import { gmGet, gmSet } from '../gm';
 
 /** 导出包顶层结构（`data` 之外的字段是协议元信息，不参与合并） */
 export interface ExportPackage {
@@ -125,12 +126,13 @@ function sameTags(a: string[], b: string[]): boolean {
  * 构造导出包。`userId` 缺失（未登录 / 取不到 ID）时返回 null —— 不降级到无隔离的旧键，
  * 那会把数据写进「下次登录后读不到」的键，等于静默丢数据。
  */
-export function buildExportPackage(): ExportPackage | null {
-  const userId = getStorageUserId();
+export function buildExportPackage(owner?: string): ExportPackage | null {
+  // 4.27.0（R13）：整次导出固定一个归属；跨标签页换 token 不会把两个账号的数据装进同一个包。
+  const userId = owner ?? getStorageUserId();
   if (!userId) return null;
 
-  const tags = loadAllTags();
-  const notes = loadAllNotes();
+  const tags = loadAllTags(userId);
+  const notes = loadAllNotes(userId);
 
   // 备注清洗：trim 后为空的**不写入**导出包（避免把「空备注」当成「要删除对方备注」的指令）；
   // 其余文本原样保留、不 trim（用户在备注里有意写的前导空格不能被吃掉）。
@@ -148,7 +150,7 @@ export function buildExportPackage(): ExportPackage | null {
   // 两段都只在非空时才写入（旧包的形状不变，`data` 段仍是那三项）
   const tombstones = buildTombstones();
   if (Object.keys(tombstones).length > 0) data.tombstones = tombstones;
-  const grace = buildGrace();
+  const grace = buildGrace(userId);
   if (Object.keys(grace).length > 0) data.grace = grace;
 
   return {
@@ -195,8 +197,8 @@ function buildTombstones(): Record<string, ExportTombstone> {
  * 带原始 `unstarredAt`：导入侧据此算出剩余时间，已超时的条目**直接消失**（不新建、不续命）。
  * 只导出仍在宽限期内的条目 —— 超期条目按 ADR 0003 本来就算已删除。
  */
-function buildGrace(): Record<string, ExportGrace> {
-  const pending = loadPendingDelete();
+function buildGrace(owner?: string): Record<string, ExportGrace> {
+  const pending = loadPendingDelete(owner);
   const now = Date.now();
   const out: Record<string, ExportGrace> = {};
   for (const repoId of Object.keys(pending)) {
@@ -365,37 +367,69 @@ export function validateExportPackage(raw: unknown): ValidateResult {
  *
  * 规则（用户 2026-10-05 裁定）：**包内非空 ⇒ 覆盖本地；为空 / 缺省 ⇒ 保留本地**。
  * 「缺省」与「空」在这里必须分开：`undefined` = 这个仓库没出现在备注表里（不算「跳过空备注」）。
+ * 4.27.0 起只改内存 map、不落盘 —— 由 `applyImportPackage` 在所有仓库规划完后每键写一次。
  */
 function applyToActive(
   repoId: string,
   incomingTags: string[],
   incomingNote: string | undefined,
   ctx: { localTags: TagMap; localNotes: Record<string, string>; report: ImportReport }
-): void {
+): { tagsChanged: boolean; notesChanged: boolean } {
   const { localTags, localNotes, report } = ctx;
+  let tagsChanged = false;
+  let notesChanged = false;
 
   // 1. 标签：包内非空 ⇒ 覆盖。为空/缺省 ⇒ 保留本地 —— 一个仓库可能只出现在 `notes` 里
   //    （有备注没标签），把「空」当成「清空本地标签」就等于「导入一份没说它标签的文件，标签没了」。
   const local = localTags[repoId] || [];
   if (incomingTags.length > 0 && !sameTags(local, incomingTags)) {
-    saveTags(repoId, incomingTags);
     localTags[repoId] = incomingTags;
     report.tagsWritten += 1;
     report.tagsRemoved += local.filter((t) => !incomingTags.includes(t)).length;
+    tagsChanged = true;
   }
 
   // 2. 备注：导入优先，空值跳过
-  if (incomingNote === undefined) return;
+  if (incomingNote === undefined) return { tagsChanged, notesChanged };
   if (isEmptyText(incomingNote)) {
     report.notesSkippedEmpty += 1;
-    return;
+    return { tagsChanged, notesChanged };
   }
   const localNote = localNotes[repoId] || '';
-  if (incomingNote === localNote) return; // 无变化，不写盘也不计入
+  if (incomingNote === localNote) return { tagsChanged, notesChanged }; // 无变化，不写盘也不计入
   if (localNote) report.notesOverwritten += 1; // 覆盖了本地非空备注：破坏性部分，提示里单独说明
-  saveNote(repoId, incomingNote);
   localNotes[repoId] = incomingNote;
   report.notesApplied += 1;
+  notesChanged = true;
+  return { tagsChanged, notesChanged };
+}
+
+/** 导入进行中标记（4.27.0）：写数据前落下、全部成功并确认后清空；下次加载据此提示“可能未完成”。 */
+export interface ImportIncompleteMarker {
+  userId: string;
+  startedAt: number;
+}
+
+/**
+ * 读取并**消费**上次未完成导入的标记（返回后标记被清空；无标记返回 null）。
+ * `currentUserId` 非空且与标记里的归属不同时不消费、不提示（留给切回原账号的会话；避免把 A 账号的
+ * 导入警告显示给 B 账号）。不清空意味着换回 A 账号后会再看到。
+ */
+export function consumeImportIncompleteMarker(currentUserId = ''): ImportIncompleteMarker | null {
+  const raw = gmGet<unknown>(STORAGE_KEYS.importState, null);
+  if (!raw || typeof raw !== 'object') return null;
+  const m = raw as Partial<ImportIncompleteMarker>;
+  if (typeof m.startedAt !== 'number') return null;
+  const marker: ImportIncompleteMarker = {
+    userId: typeof m.userId === 'string' ? m.userId : '',
+    startedAt: m.startedAt,
+  };
+  // 当前归属为空（无 token 身份且无登录会话）时不能把 A 的未完成标记消费掉：
+  // 否则 A 重新成为归属后不再提示，用户失去“重导同一文件”的线索。
+  if (marker.userId && marker.userId !== currentUserId) return null;
+  const cleared = gmSet(STORAGE_KEYS.importState, null);
+  if (!cleared.ok) console.warn('[github-star-manager] 清除未完成导入标记失败（下次加载可能再次提示）');
+  return marker;
 }
 
 /**
@@ -420,12 +454,13 @@ function applyToActive(
  * **无缓存时的「先同步一次」由调用方（UI 层）编排** —— 本模块是纯逻辑层，按 D9 的分层铁律
  * **不触发同步**（见 `ui/exportImportMenu.ts`）。
  *
- * ## 与风险 22 的关系（4.17.0）
+ * ## 4.27.0：事务化与墓碑/pending 保护
  *
- * 本函数**不再往 `stars_repo_cache` 写任何条目**，且分派**以缓存成员关系为唯一判据** ⇒「缓存条目与
- * 宽限期条目并存」不可能由导入产生 ⇒ `markRepoUnstarred()` 那条「用空活区覆盖非空备份」的分支
- * 不再可达（该函数 4.17.0 一行未动）。旧包里的 `data.repoCache` 仍然**校验**，但内容被忽略
- * （不再写入）—— 详见 docs/adr/0001 追加段。
+ * - 先在内存里规划出 tags/notes/pending/cache 四张**最终 map**，再每键只写一次（取代原先逐仓库写整表）；
+ *   写前落 `stars_import_state` 标记，全部成功后清空；失败时标记保留，UI 据此提示“可能已部分写入，请重导”。
+ * - **本地已有 pending 的仓库不再重建墓碑**（`findPendingKey` 按数字键或可确认的名称键判断）：
+ *   4.23.0 的墓碑导入不查 pending，会重新造出“缓存+宽限期”并存（风险 22 的回归路径）；pending 优先。
+ * - 旧包里的 `data.repoCache` 仍然**校验**、内容忽略（不写缓存）。旧包形状保持兼容。
  *
  * **曾用过什么（4.17.0 发布前独立审查抓到的反例，同日删）**：首版分派条件写成
  * `hasApiData() && cache[repoId]`，多出来的那半个 `hasApiData()` 是错的 —— 它读
@@ -433,13 +468,15 @@ function applyToActive(
  * 不写 meta** ⇒「缓存里已有该仓库、`hasApiData()` 仍为假」是可达状态，此时**已在缓存里的仓库会被判成
  * 「未确认」而进宽限期**，并存态与风险 22 一起复活。判据收敛到成员关系后，「不可能由导入产生」才成立。
  * 回归锁 = 夹具 `[12]`（`tests/exportImport/run.cjs`）。
- *
- * 写入按仓库逐个进行，只在有实际变化时落盘。
  */
-export function applyImportPackage(pkg: ExportPackage): ImportReport {
-  const localTags = loadAllTags();
-  const localNotes = loadAllNotes();
+export function applyImportPackage(pkg: ExportPackage, ownerArg?: string): ImportReport {
+  // 4.27.0（R13）：导入开始捕获归属；await 预同步期间换 token 也把包写回发起/包声明的账号。
+  const owner = ownerArg ?? getStorageUserId();
+  if (!owner) throw new Error('取不到归属账号，导入已取消');
+  const localTags = loadAllTags(owner);
+  const localNotes = loadAllNotes(owner);
   const localCache = loadRepoCache();
+  const localPending = loadPendingDelete(owner);
   const cacheAvailable = hasApiData();
 
   const report: ImportReport = {
@@ -456,15 +493,20 @@ export function applyImportPackage(pkg: ExportPackage): ImportReport {
     graceAppliedActive: 0,
     cacheAvailable,
   };
+  let cacheChanged = false;
+  let pendingChanged = false;
+  let tagsChanged = false;
+  let notesChanged = false;
 
   // 0. 墓碑（4.23.0）：**先**重建元数据，后面的标签/备注循环才会认「该仓库在缓存里」而写活区
   //    （墓碑卡片的标签/备注仍在活区 ⇒ 它们本来就在 `data.tags` / `data.notes` 里）。
   //    本地已有该仓库 ⇒ 跳过：本地是权威（可能已 re-star / 已重新同步），不拿一份旧快照覆盖。
+  //    4.27.0：本地已有 pending（数字键或名称键）也跳过 —— pending 优先，不再造出缓存+宽限期并存。
   const tombstones = pkg.data.tombstones || {};
-  let cacheChanged = false;
   for (const repoId of Object.keys(tombstones)) {
     if (localCache[repoId]) continue;
     const t = tombstones[repoId];
+    if (findPendingKey(localPending, repoId, t.name)) continue;
     const entry: RepoData = { name: t.name, tombstone: { at: t.at, status: t.status } };
     if (t.desc !== undefined) entry.desc = t.desc;
     if (t.lang !== undefined) entry.lang = t.lang;
@@ -480,7 +522,6 @@ export function applyImportPackage(pkg: ExportPackage): ImportReport {
     report.tombstonesRestored += 1;
     cacheChanged = true;
   }
-  if (cacheChanged) saveRepoCache(localCache);
 
   // 1. 宽限期（4.23.0）：包里带原始 `unstarredAt` ⇒ 已超时的条目**直接消失**（不建、不续命）。
   //    本地已是 star 状态（缓存在）⇒ 标签/备注直接写活区，与普通仓库同一条胜负规则。
@@ -490,12 +531,14 @@ export function applyImportPackage(pkg: ExportPackage): ImportReport {
     const g = grace[repoId];
     const tags = dedupe(g.tags.filter((t) => t.trim()));
     if (localCache[repoId]) {
-      applyToActive(repoId, tags, g.note, { localTags, localNotes, report });
+      const r = applyToActive(repoId, tags, g.note, { localTags, localNotes, report });
+      tagsChanged = tagsChanged || r.tagsChanged;
+      notesChanged = notesChanged || r.notesChanged;
       report.graceAppliedActive += 1;
       continue;
     }
-    const r = restorePendingFromExport(repoId, { name: g.name, tags, note: g.note, unstarredAt: g.unstarredAt });
-    if (r === 'restored') report.graceRestored += 1;
+    const r = planRestorePendingFromExport(localPending, repoId, { name: g.name, tags, note: g.note, unstarredAt: g.unstarredAt });
+    if (r === 'restored') { report.graceRestored += 1; pendingChanged = true; }
     else if (r === 'expired') report.graceExpired += 1;
   }
 
@@ -519,13 +562,35 @@ export function applyImportPackage(pkg: ExportPackage): ImportReport {
       // 与 DOM/请求边界共用纯名称校验。不合格按没有名称处理，数字 ID 仍可恢复。
       const rawName = pkg.data.repoNames?.[repoId] ?? '';
       const name = repoFullName(rawName);
-      if (addPendingFromImport(repoId, incomingTags, incomingNote || '', name)) report.pendingAdded += 1;
+      if (planAddPendingFromImport(localPending, repoId, incomingTags, incomingNote || '', name)) {
+        report.pendingAdded += 1;
+        pendingChanged = true;
+      }
       continue;
     }
 
-    applyToActive(repoId, incomingTags, incomingNote, { localTags, localNotes, report });
+    const r = applyToActive(repoId, incomingTags, incomingNote, { localTags, localNotes, report });
+    tagsChanged = tagsChanged || r.tagsChanged;
+    notesChanged = notesChanged || r.notesChanged;
   }
 
-  report.tagRepos = Object.keys(loadAllTags()).length;
+  report.tagRepos = Object.keys(localTags).length;
+  if (!tagsChanged && !notesChanged && !pendingChanged && !cacheChanged) return report;
+
+  // 2. 事务标记：写数据前落下；任何一步失败都保留，供下次加载提示重导（不做自动回滚）。
+  const marker: ImportIncompleteMarker = { userId: owner, startedAt: Date.now() };
+  if (!gmSet(STORAGE_KEYS.importState, marker).ok) {
+    throw new Error('导入未开始：无法写入导入状态标记');
+  }
+
+  // 3. 每键只写一次。数据键在前、cache 在后：崩溃时不会先出现“灰卡但没有标签”。
+  if (pendingChanged && !savePendingDelete(localPending, owner).ok) throw new Error('导入失败：宽限期备份写入未成功');
+  if (tagsChanged && !saveAllTags(localTags, owner).ok) throw new Error('导入失败：标签写入未成功');
+  if (notesChanged && !saveAllNotes(localNotes, owner).ok) throw new Error('导入失败：备注写入未成功');
+  if (cacheChanged && !saveRepoCache(localCache).ok) throw new Error('导入失败：墓碑缓存写入未成功');
+
+  // 4. 全部成功：清标记。清失败只记录（数据已落盘；下次加载会多一次“可能未完成”提示）。
+  const cleared = gmSet(STORAGE_KEYS.importState, null);
+  if (!cleared.ok) console.warn('[github-star-manager] 导入已完成，但清除导入状态标记失败');
   return report;
 }

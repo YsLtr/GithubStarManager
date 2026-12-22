@@ -1,7 +1,7 @@
 'use strict';
 const assert = require('node:assert/strict');
 
-module.exports = async function reviewTimeout({ test, api, queue, mock, metadata, state }) {
+module.exports = async function reviewTimeout({ test, api, writes, identity, queue, mock, metadata, state }) {
   await test('read deadline covers stalled headers and bodies; queue continues after abort', async () => {
     const savedFetch = global.fetch;
     const savedTimer = global.setTimeout;
@@ -40,6 +40,65 @@ module.exports = async function reviewTimeout({ test, api, queue, mock, metadata
           assert.equal(aborted, true, 'real AbortSignal reached request/body');
         } finally { clearTimeout(watchdog); }
       }
+    } finally {
+      global.fetch = savedFetch;
+      global.setTimeout = savedTimer;
+    }
+  });
+
+
+  await test('write deadline covers stalled response body; queue continues', async () => {
+    const savedFetch = global.fetch;
+    const savedTimer = global.setTimeout;
+    global.setTimeout = (fn, ms, ...args) => savedTimer(fn, ms === 20_000 ? 15 : ms, ...args);
+    try {
+      let aborted = false;
+      let writeStarted = false;
+      global.fetch = async (url, init) => {
+        if (String(url).endsWith('/repositories/12')) {
+          return new Response('{"id":12,"full_name":"x/y"}', { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        writeStarted = true;
+        assert.equal(init.method, 'PUT');
+        return new Response(new ReadableStream({ start(controller) {
+          controller.enqueue(new TextEncoder().encode('partial error'));
+          init.signal.addEventListener('abort', () => { aborted = true; controller.error(new Error('aborted body')); });
+        } }), { status: 403 });
+      };
+      const first = queue.enqueueMutation({ key: 'write-timeout-body', label: 'timeout',
+        run: () => writes.setStarState('ghp_x', { repoId: '12' }, true) });
+      const next = queue.enqueueMutation({ key: 'after-write-timeout', label: 'next', run: async () => 'continued' });
+      assert.ok(first && next);
+      let watchdog;
+      try {
+        const [writeResult, nextResult] = await Promise.race([
+          Promise.all([first.done, next.done]),
+          new Promise((_resolve, reject) => { watchdog = savedTimer(() => reject(new Error('write deadline failed')), 1000); }),
+        ]);
+        assert.equal(writeResult.ok, false);
+        assert.equal(nextResult, 'continued');
+        assert.equal(writeStarted, true, 'non-vacuous: write started');
+        assert.equal(aborted, true, 'AbortSignal reached stalled response body');
+      } finally { clearTimeout(watchdog); }
+    } finally {
+      global.fetch = savedFetch;
+      global.setTimeout = savedTimer;
+    }
+  });
+
+  await test('identity lookup deadline covers stalled JSON body', async () => {
+    const savedFetch = global.fetch;
+    const savedTimer = global.setTimeout;
+    global.setTimeout = (fn, ms, ...args) => savedTimer(fn, ms === 20_000 ? 15 : ms, ...args);
+    let aborted = false;
+    global.fetch = async (_url, init) => new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"id":12,'));
+      init.signal.addEventListener('abort', () => { aborted = true; controller.error(new Error('aborted identity body')); });
+    } }), { status: 200 });
+    try {
+      const result = await identity.resolveTokenIdentity('ghp_x');
+      assert.deepEqual(result, { ok: false, reason: 'unknown' });
+      assert.equal(aborted, true, 'AbortSignal reached stalled identity body');
     } finally {
       global.fetch = savedFetch;
       global.setTimeout = savedTimer;

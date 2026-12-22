@@ -1,4 +1,5 @@
 import { getNote, saveNote } from '../storage/notes';
+import { getStorageUserId } from '../storage/tags';
 import { armPressTracking, finishInlineEdit, isInlineCommitSuppressed, suppressInlineCommit } from '../inlineEdit';
 
 /**
@@ -34,15 +35,16 @@ export function disposeNotesEditor(notesContainer: HTMLElement): void {
 }
 
 /** 渲染卡片备注区，并绑定点击进入编辑态 */
-export function renderNotes(notesContainer: HTMLElement): void {
+export function renderNotes(notesContainer: HTMLElement, owner = getStorageUserId()): void {
   const repoId = notesContainer.dataset.repoId || '';
   if (!repoId) return;
+  // 4.27.0：本轮渲染/编辑器所属的归属；之后换 token，提交与重画仍用发起账号（R13）。
 
   // 先摘旧监听：本函数可能被反复调用（星标变更、标签保存后的整页重绘、同步后重绘），
   // 不摘就会在同一个容器上叠出多枚一模一样的监听。
   disposeNotesEditor(notesContainer);
 
-  const note = getNote(repoId);
+  const note = getNote(repoId, owner);
   // 清空会摘掉可能正在聚焦的 textarea，而 Chromium 在**摘除之前**就派发 blur（实测 isConnected 仍为
   // true）⇒ 不抑制的话，这次 blur 会被 commit 当成用户提交：草稿写回活区，且 commit 里的
   // `renderNotes()` 会把本函数重新跑一遍、把「点击进编辑」的监听重新绑上（见 inlineEdit.ts）。
@@ -74,7 +76,7 @@ export function renderNotes(notesContainer: HTMLElement): void {
 
     const textarea = document.createElement('textarea');
     textarea.className = 'stars-card-notes-edit';
-    textarea.value = getNote(repoId);
+    textarea.value = getNote(repoId, owner);
     textarea.placeholder = '输入备注…';
     notesContainer.appendChild(textarea);
     // 从这一刻起可能出现「按着鼠标在别处、这里失焦」⇒ 收尾要避开那一次手势（见 inlineEdit.ts）
@@ -92,19 +94,25 @@ export function renderNotes(notesContainer: HTMLElement): void {
       if (isInlineCommitSuppressed()) return;
       // 已被真正摘掉（异步移除、卡片整体销毁）的节点不落盘：外部取关后活区该为空。
       if (!textarea.isConnected) return;
-      finished = true;
       // 落盘同步做（这一下点击可能立刻导航走），换 DOM 的部分推迟到手势之后：
       // 在按下与松开之间重画会把用户正在点的那个节点换掉，那一击的 click 就没了（见 inlineEdit.ts）。
-      saveNote(repoId, textarea.value.trim());
+      // 4.27.0：写盘失败必须可见（不能关掉编辑框假装成功）；失败时保留草稿，用户可重试。
+      const saved = saveNote(repoId, textarea.value.trim(), owner);
+      if (!saved.ok) {
+        window.alert('备注保存失败：本地存储写入未成功，草稿仍保留在编辑框里，请稍后重试。');
+        textarea.focus();
+        return;
+      }
+      finished = true;
       finishInlineEdit(() => {
         if (!notesContainer.isConnected) return;
-        renderNotes(notesContainer);
+        renderNotes(notesContainer, owner);
       });
     }
 
     textarea.addEventListener('blur', () => commit());
     textarea.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape') { cancelled = true; renderNotes(notesContainer); }
+      if (ev.key === 'Escape') { cancelled = true; renderNotes(notesContainer, owner); }
     });
   };
 

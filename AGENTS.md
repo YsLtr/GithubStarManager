@@ -1,8 +1,27 @@
 # GithubStarManager — Agent Handoff
 
 > **权威分工（本文件不重复它们的内容）**
-> 架构 / 模块职责 / 数据流 / 存储模型 → **`DEVELOPER.md`**；历史过程 → **`git log`**；决策全文与依据 → **`docs/adr/0001`–`0018`**；实施计划与逐条验证 → **`docs/plans/`**（历史在 `archive/2026/`）；可复用的验证数字 / A/B 反证 → gbrain `people/me`。
+> 架构 / 模块职责 / 数据流 / 存储模型 → **`DEVELOPER.md`**；历史过程 → **`git log`**；决策全文与依据 → **`docs/adr/0001`–`0019`**；实施计划与逐条验证 → **`docs/plans/`**（历史在 `archive/2026/`）；可复用的验证数字 / A/B 反证 → gbrain `people/me`。
 > 本文件只留四样：**下一轮交接、当前状态、仍生效的硬口径、调试要点与下一步**。
+
+---
+
+## 本轮交接：4.27.0 —— 中断/崩溃鲁棒性加固（D42）
+
+交接时间：**2026-12-22 15:40 +0800**；分支 `master`。
+
+- **问题**：用户要求审计“进行中的操作”在取消、关窗、崩溃/断电下的中间状态与恢复/清理；审计报告 `docs/robustness-audit-2026-12-16.md`，方案 `docs/robustness-fix-proposals-2026-12-16.md`。核心结论：所有存储写入是多个 GM 键的顺序写，没有事务/日志/锁；恢复方向的写序、unstar 的覆盖、默认值回灌、无 Token 无对账、多标签 RMW 是主要风险。
+- **用户裁定**（2026-12-22）：① 接受“24h 到期后等一次成功同步确认才删除”；② 合并按 **pending 优先 + 并集**；③ **不做**跨标签页锁/异步化；④ 换 token 后已排队/已打开的操作**用旧凭据完成**；⑤ **允许** `pagehide` 自动提交内联草稿。
+- **数据交接**（`src/storage/pendingDelete.ts` 是唯一实现）：恢复改为“先并集补活区 → 写 cache → 最后删 pending”；`markRepoUnstarred` 合并式写 pending（保留未过期计时，空不覆盖非空，pending 优先并集）；`reconcilePending()` 在加载时收敛 `cache+pending`、孤儿活区，同步 C 段/清理路径复用同一合并规则就地收敛；全量同步 B/C 用 `findPendingKey` 支持数字键与名称键，C 段对 cache 已有且远端仍存在的 pending 补活区并删；`markRepoStarred` 不覆盖 cache 已有元数据、清旧墓碑，**并把名称键 cache 并入数字键**；卡片成功提交用远端解析出的数字 ID（名称键卡片也不会再新建名称键 cache），`markRepoUnstarred` 可带 `extraCacheKeys` 清源缓存/活区；`prepareResolvedRestore` 支持旧凭据/归属，并在提交时按源键/全名找 pending。
+- **清理语义**：`listRestorable`/`getPendingInGrace` 不再按墙钟隐藏过期项；加载只做“重复安全”清理；完整删除只在成功且内容有变化的同步后（`cleanupExpiredUnstarred({confirmed:true, owner})`）；全 304 不算确认；无 Token 不删；名称键 pending 不自动删（只人工恢复）。
+- **存储层**（`src/gm.ts`）：哨兵默认值判断 GM 缺键（合法 `{}` 不再被旧镜像复活）；LS 镜像改为**每键信封** `{__gsmMirror:1, dirty, value}`（dirty 与值同一个 LS 键，不再有“先镜像后标记”的崩溃窗）；GM 写失败/缺席时写 dirty 镜像，读取优先 dirty 并回写；GM 成功时 dirty 清除（崩溃在 GM 成功与清 dirty 之间时两者同值，无害）；GM+LS 双失败保留旧镜像；GM 读失败时不拿 LS 覆盖 GM；敏感键永不读写镜像；`gmSet` 返回 `{ok,gm,ls}`；编辑器/导入/Token 保存失败可见（`save-failed`/不报成功/保持编辑态）。
+- **同步**：`buildLocalSlices` 排除墓碑（实测修复 hybrid 304 误清墓碑、计数错位）；meta 紧贴 cache 写入（先于通知/重绘）；提交失败抛错、不再谎称“未改动任何数据”；`isSyncRunning`/`waitForCurrentSync` 供导入协调；owner 在同步开始时捕获；归属中途切换时不发旧账号的简报/恢复通知、不重画网格；清理删除 pending 时补一次重绘（避免卡片停在只读）。
+- **导入/导出**：导入先在内存规划四张最终 map、每键只写一次；新增 `stars_import_state` marker（成功清空、失败保留并在下次 Stars 页提示重导；当前归属为空时不消费别人的 marker）；墓碑段遇本地 pending 跳过；导入互斥、预同步等待在途同步；**确认导入时捕获 `pkg.user.id` 与 token，预同步也用它**（换 token 后不拿 B 的星标列表决定 A 的数据去向）；导入/导出按 `pkg.user.id`；导出固定 owner；`GM_download.onerror` 接入、导出整体 try/catch。
+- **凭据/归属**：卡片、恢复窗口/逐条/批量、通知恢复、异常检查、导入、同步、编辑器、删除异常均捕获 `{token, owner}`；写回发起账号；归属切换不重画旧卡片/网格（卡片、编辑器、恢复窗口的检查/删除、同步简报与重绘都有 owner 守卫）。
+- **UI**：恢复批次状态提升到模块级（批次运行中 TM 菜单重开窗口被拒绝）；单行检查行级 busy 禁删（批量检查也拒绝与单行检查并发）；批量恢复 AbortSignal 撤销排队项；`restoreOne` 开始确认 pending 仍在；恢复链路补 catch/finally；墓碑卡本地失败时回滚乐观星标；通知动作暂停 3s 计时；`pagehide` 提交内联草稿（随编辑器生命周期注册）；写请求 20s deadline **覆盖响应体**；身份查询 20s deadline **覆盖 JSON 响应体**；导出 onerror。
+- **验证**：`npm run check` 绿、dist **276.63 kB**、`@grant` 恰 5 项；`npm run test:api` **47 通过**；`npm run test:exportimport` **240 通过**；浏览器夹具 `assert-tombstone-check` / `assert-restore-links` / `assert-keep-page` / `assert-defer-rerender` / `assert-edit-click` 全部 `errors: []`（`edit-click` 必须 `Page.bringToFront`/`document.hasFocus()` 为真，否则 E 会假失败）。新增测试见计划文档。
+- **边界/残余**：未在真实 GitHub 页面/多标签/断电真机复验；跨标签页无锁（用户裁定不做，meta/cache 仍可能交错）；UI 新竞态（重开窗口、行级 busy、取消排队）无新浏览器回归用例；导入仍按 D39/0016 丢弃已过期条目，`buildGrace` 仍不导出过期项；名称键改名后不会自动匹配/删除；**旧版本留下的名称键 cache 不会被整表同步自动归一**（新写入已阻断；卡片写/恢复路径可自愈）；卡片 `cache+pending` 收敛前仍只读；R7/R22/R24 未做。
+- 决策全文：`docs/adr/0019-robustness-hardening.md`（D42）；实施与逐条验证：`docs/plans/2026-12-22-robustness-hardening.md`。
 
 ---
 
@@ -167,9 +186,9 @@
 
 ## 当前状态
 
-版本 **4.26.0**（`package.json` 是单一版本源，`vite.config.ts` 读它写脚本头）。
+版本 **4.27.0**（`package.json` 是单一版本源，`vite.config.ts` 读它写脚本头）。
 
-本轮落点 = 4.26.0（异常仓库手动检查，`docs/adr/0018`）。版本演进与每轮改了什么查 `git log`，决策依据查 `docs/adr/`。
+本轮落点 = 4.27.0（中断/崩溃鲁棒性加固，`docs/adr/0019` / D42）。版本演进与每轮改了什么查 `git log`，决策依据查 `docs/adr/`。
 唯一需要跨版本记住的四条实测结论：
 - **主题 token**：GitHub 的 `--color-*` 一代已整体改名（`--bgColor-*` / `--fgColor-*` / `--borderColor-*`）；真机暗色页实测旧名在 `:root` 上**全为空**。内联 UI 一律走 `ui/theme.ts` 的 `resolveUiTheme()`，**不写死颜色**（`scripts/verify-theme-tokens.cjs` 把关）。
 - **事件在节点离场后不可用**：移除聚焦元素**会**派发 `blur`，但目标要么已在文档外（`blur`/`focusout` 都传播不到 `document`），要么——**4.20.1 实测，三次一致**——派发发生在**摘除之前**：那一刻 `isConnected` 仍是 `true`、`parentNode` 还在、`document.contains()` 也 true。两个后果都要记住：① 任何「靠 document 上的收尾事件兜住被删节点」的写法都会挂死 ⇒ 要挂在**捕获相位** `blur` 上，或者干脆别删（D36 的做法）；② **`isConnected` 挡不住「脚本重绘摘掉编辑器」** ⇒ 想区分「用户失焦」与「重绘副作用」只能靠发起方标志（`src/inlineEdit.ts` 的 `suppressInlineCommit()`）。
@@ -217,6 +236,8 @@
 - **D40 · 恢复窗口的仓库名是直链**（4.25.0，issue #6，全文 `docs/adr/0017`）：TM 菜单「♻️ 取消/异常的 Star 仓库」两个分区的行内仓库名，在可解析为 `owner/repo` 时必须是 `<a href="https://github.com/<owner>/<repo>">`，**`target="_blank"` + `rel="noopener noreferrer"`** —— 同页跳转会卸载页面、连正在跑的批量恢复（`restoreMany` 串行循环）一起中断。解析不出（旧条目只剩数字 repoId）⇒ 纯文本、**不猜地址**。五条不可动的形状：① 两个分区共用 `repoNameEl()`，不得各写一份；② 链接色只走 `theme.accentFg`（D35），不写字面量；③ 执行批量恢复期间链接**不禁用**（新标签页不影响原页面的队列）；④ 窗口打开**零网络** —— 名称取本地保存的数据，不做 `/repositories/{id}` 重解析（D34 的 API 通路不在这里用）；⑤ **点击范围只覆盖高亮文字**：外层 `<span>` 才是 `flex: 1 1 auto` 的项（吃满剩余宽度保持行对齐），`<a>` 在里面当内联元素、**不得自己带 `flex:1`** —— 否则链接盒子随 flex 撑开，点名字右侧空白也会跳转（实测改前 287.6px vs 文字 77.8px）。新增列表/分区若展示仓库名，复用这份实现。
 
 - **D41 · 异常仓库的手动检查与重新加星**（4.26.0，全文 `docs/adr/0018`）：恢复窗口异常分区每行有「检查」、批量按钮行有「检查选中」（与「删除选中」并立、共用同一勾选集）。检查 = 经 `enqueueMutation()` 调 `setStarState(getToken(), target, true)`（D34 解析；写通道静默分派）：**加星成功才** `clearRepoTombstone(repoId, 当前 fullName)`（可刷新改名后的全名）+ 移出行 + `applyFilters({ keepPage: true })`；**404/410/451（解析或写入阶段）⇒ 墓碑原样保留**（`at`/`status` 不改，不发写）；网络/401/403/429/5xx/写入失败/无凭证 ⇒ 保留墓碑、**不改本地数据**；401 经 `notifyTokenIssue` 上报，401、限流、无凭证让整批停住后续。`beforeWrite` 再确认墓碑仍在（用户排队期间删除则放弃写入）。**取消立即生效**（用户裁定）：`AbortSignal` 触发后 `checkTombstone` 立刻 resolve `cancelled`（不等待在途条目），`checkTombstones` 返回已获取结果、丢弃剩余；队列中未发出的条目 `cancelQueued()`，已发出的请求不回滚但结果不再写回本地。**关闭窗口 = 取消 + 不显示结果**：检查批次运行中 `关闭`/×/Esc/遮罩都走 `requestClose()`，abort 所有进行中的检查并立即关窗；之后只把已完成恢复的本地状态 `applyFilters`，不写 status、不弹 alert（恢复批次仍禁用关闭）。六条不可动的形状：① **检查必须重新加星**（用户裁定：未删除 = 用户仍想 star；GitHub 在仓库不可访问时去掉的 star 要补回），**禁止只清墓碑/只本地回滚**（D6/D7「恢复必须打远端」）；② 清墓碑唯一实现是 `clearRepoTombstone()`，**不得**在检查路径用 `removeTombstones()`（它会删除条目连带标签/备注，是删除按钮的语义）或复制一份 `delete cache[id].tombstone`；③ 判据与 D38 共用 `isGoneStatus()`（在 `api/repositories.ts`），不确定绝不当作恢复；④ 写入走全局串行变异队列（D10：串行硬要求、相邻写 ≥1s），与卡片星按钮/恢复共用队列；⑤ 检查与删除共用 `running` 互斥门、勾选集与 `makeSection()` 骨架（`alt` 批量动作），批量先 `confirm`（条数 + 预估耗时）、可取消、进度写 status 行；⑥ 窗口打开仍零网络（直链名称取自本地），只有点击检查才发 API 请求。
+
+- **D42 · 中断/崩溃鲁棒性**（4.27.0，全文 `docs/adr/0019`）：本地权威数据交接以 `pendingDelete.ts` 为唯一合并/收敛实现。**pending 优先 + 并集**（标签去重并集 pending 在前；备注并集，不同非空文本空行连接；`unstarredAt` 不因合并重置）；恢复写序 = 先并集补活区 → 写 cache → 最后删 pending，unstar = 写 pending → 删 cache → 清活区；**任何方向不先删唯一副本**。加载时调用 `reconcilePending()`（同步 C 段与清理路径用同一合并规则就地收敛）：cache 非墓碑 + pending → 补活区保留 pending；cache 墓碑 + pending → pending 优先删灰卡；cache 无 + pending → 活区并入 pending 后清空。宽限期 **24h 到期 ≠ 立即删**：加载只做重复安全清理；完整删除只在成功且内容有变化的同步之后（304 不算确认）；无 Token/同步失败保留；过期未确认仍在窗口显示（`expired`），名称键不自动删。存储层：`gmGet` 用哨兵判断 GM 缺键（合法 `{}` 不再被旧镜像复活）；LS 镜像是每键信封 `{__gsmMirror:1, dirty, value}`，GM 失败/缺席写 dirty、读取优先 dirty 并回写；GM 成功清 dirty；GM+LS 双失败保留旧镜像；GM 读失败不拿 LS 覆盖 GM；敏感键永不读写镜像；`gmSet` 返回 `{ok,gm,ls}`、关键写入失败可见。同步：`buildLocalSlices` 排除墓碑；meta 紧贴 cache 写；提交失败抛错；归属切换不重画/不弹旧账号简报；清理删除 pending 后补重绘。导入：先规划最终 map、每键一次写，`stars_import_state` marker（成功清空/失败保留提示重导），墓碑段检查本地 pending；导入互斥/等待在途预同步；确认导入时捕获 `pkg.user.id` 与 token，预同步也按该账号；按包归属显式写。**操作级捕获 `{token, owner}`**：卡片/恢复/检查/导入/同步/编辑器/删除异常等用开始时的凭据与归属完成（换 token 后仍写回发起账号），旧操作引起的重画先判归属是否仍为当前；`prepareResolvedRestore` 显式 owner 时不因当前 token 变化而拒绝。UI：恢复批次状态模块级（重开窗口被拒）、单行检查行级 busy（批量检查不与单行并发）、批量恢复取消撤销排队项、`restoreOne` 确认 pending 仍在、墓碑卡本地失败回滚乐观星标、通知动作暂停计时、`pagehide` 自动提交草稿；写请求/身份查询 20s deadline 覆盖正文；导出 onerror。**不做**：跨标签页锁/异步化、cacheRev、草稿 sessionStorage 持久化（用户裁定/未采纳）；meta/cache 交错、整表 RMW 丢更新、单键原子性仍为已知残余。
 
 ---
 

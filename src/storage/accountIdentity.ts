@@ -28,7 +28,7 @@
  * 证据：`docs/research-finegrained-getuser.md`、`.pi/tmp/risk21-research.md` §3。
  */
 import { STORAGE_KEYS } from '../constants';
-import { gmGet, gmSet } from '../gm';
+import { gmGet, gmSet, type GmWriteResult } from '../gm';
 import { detectTokenKind, notifyTokenIssue } from '../tokenConfig';
 
 /** token 所属账号的最小身份（数字 `id` 是官方明文「durable user ID」，`login` 可改、只作展示） */
@@ -68,12 +68,13 @@ export function getTokenIdentitySync(token: string): TokenIdentity | null {
   return cache[fingerprint(token)] ?? null;
 }
 
-/** 记下一份凭证的身份（**只在成功拿到身份后调用**；失败留下的空条目会让下次求值点跳过重试） */
-export function rememberTokenIdentity(token: string, identity: TokenIdentity): void {
-  if (!token) return;
+/** 记下一份凭证的身份（**只在成功拿到身份后调用**；失败留下的空条目会让下次求值点跳过重试）。
+ *  返回写入结果（4.27.0）：身份没写进去就不能假装“token 与身份已绑定”。 */
+export function rememberTokenIdentity(token: string, identity: TokenIdentity): GmWriteResult {
+  if (!token) return { ok: false, gm: false, ls: false };
   const fp = fingerprint(token);
   const cache = gmGet<IdentityCache>(STORAGE_KEYS.accountIdentity, {});
-  gmSet(STORAGE_KEYS.accountIdentity, { ...cache, [fp]: identity });
+  return gmSet(STORAGE_KEYS.accountIdentity, { ...cache, [fp]: identity });
 }
 
 /** 网络解析的结果。`dead` = 401（token 失效，另走失效上报链）；`unknown` = 其余一切失败（临时性） */
@@ -88,44 +89,56 @@ export type TokenIdentityResult =
  * 本函数返回 `dead`；403/429/5xx/网络失败一律返回 `unknown`。**只有成功才写缓存**。
  */
 export async function resolveTokenIdentity(token: string): Promise<TokenIdentityResult> {
-  let resp: Response;
+  // 4.27.0（R25）：身份查询也要有 deadline，避免按钮永久禁用 / 单飞 Promise 挂死本会话的归属求值。
+  // 计时覆盖响应头与 JSON 正文（读体停滞时也要能释放）。
+  const ctrl = new AbortController();
+  const timer = globalThis.setTimeout(() => ctrl.abort(), 20_000);
   try {
-    resp = await fetch('https://api.github.com/user', {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
-    });
-  } catch (err) {
-    console.warn('[github-star-manager] 取 token 身份失败（网络层）', err);
-    return { ok: false, reason: 'unknown' };
-  }
+    let resp: Response;
+    try {
+      resp = await fetch('https://api.github.com/user', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+        signal: ctrl.signal,
+      });
+    } catch (err) {
+      console.warn('[github-star-manager] 取 token 身份失败（网络层）', err);
+      return { ok: false, reason: 'unknown' };
+    }
 
-  if (resp.status === 401) {
-    notifyTokenIssue('401 Bad credentials：Token 已失效或被撤销');
-    return { ok: false, reason: 'dead' };
-  }
-  if (!resp.ok) {
-    console.warn(`[github-star-manager] 取 token 身份失败（HTTP ${resp.status}）`);
-    return { ok: false, reason: 'unknown' };
-  }
+    if (resp.status === 401) {
+      notifyTokenIssue('401 Bad credentials：Token 已失效或被撤销');
+      return { ok: false, reason: 'dead' };
+    }
+    if (!resp.ok) {
+      console.warn(`[github-star-manager] 取 token 身份失败（HTTP ${resp.status}）`);
+      return { ok: false, reason: 'unknown' };
+    }
 
-  try {
-    const data = (await resp.json()) as { id?: unknown; login?: unknown };
-    const id = typeof data.id === 'number' ? String(data.id) : typeof data.id === 'string' ? data.id : '';
-    if (!id) return { ok: false, reason: 'unknown' };
-    const identity: TokenIdentity = { id, login: typeof data.login === 'string' ? data.login : '' };
-    rememberTokenIdentity(token, identity);
-    return { ok: true, identity };
-  } catch (err) {
-    console.warn('[github-star-manager] 解析 token 身份响应失败', err);
-    return { ok: false, reason: 'unknown' };
+    try {
+      const data = (await resp.json()) as { id?: unknown; login?: unknown };
+      const id = typeof data.id === 'number' ? String(data.id) : typeof data.id === 'string' ? data.id : '';
+      if (!id) return { ok: false, reason: 'unknown' };
+      const identity: TokenIdentity = { id, login: typeof data.login === 'string' ? data.login : '' };
+      if (!rememberTokenIdentity(token, identity).ok) {
+        console.warn('[github-star-manager] 已取到 Token 归属但身份缓存写入失败；按“未确认”处理（token 仍可保存）');
+        return { ok: false, reason: 'unknown' };
+      }
+      return { ok: true, identity };
+    } catch (err) {
+      console.warn('[github-star-manager] 解析 token 身份响应失败', err);
+      return { ok: false, reason: 'unknown' };
+    }
+  } finally {
+    globalThis.clearTimeout(timer);
   }
 }
 
 /** 保存 token 的结果（调用方据此给提示；`kind` 仅用于日志文案） */
 export interface TokenSaveOutcome {
-  result: 'saved' | 'saved-unverified' | 'cleared' | 'invalid' | 'dead';
+  result: 'saved' | 'saved-unverified' | 'cleared' | 'invalid' | 'dead' | 'save-failed';
   kind: string | null;
 }
 
@@ -145,7 +158,7 @@ export interface TokenSaveOutcome {
 export async function setTokenVerified(raw: string): Promise<TokenSaveOutcome> {
   const tok = raw.trim();
   if (!tok) {
-    gmSet(STORAGE_KEYS.githubPat, '');
+    if (!gmSet(STORAGE_KEYS.githubPat, '').ok) return { result: 'save-failed', kind: null };
     return { result: 'cleared', kind: null };
   }
   const kind = detectTokenKind(tok);
@@ -153,12 +166,12 @@ export async function setTokenVerified(raw: string): Promise<TokenSaveOutcome> {
 
   const res = await resolveTokenIdentity(tok);
   if (res.ok) {
-    gmSet(STORAGE_KEYS.githubPat, tok);
+    if (!gmSet(STORAGE_KEYS.githubPat, tok).ok) return { result: 'save-failed', kind };
     return { result: 'saved', kind };
   }
   if (res.reason === 'dead') return { result: 'dead', kind };
 
-  gmSet(STORAGE_KEYS.githubPat, tok);
+  if (!gmSet(STORAGE_KEYS.githubPat, tok).ok) return { result: 'save-failed', kind };
   console.warn(
     '[github-star-manager] 未能确认 Token 所属账号（临时故障），已保存 token。'
     + '本次归属暂按当前登录账号处理；若该账号不是 Token 的主人，标签/备注/宽限期备份会暂存在登录者的命名空间下，'

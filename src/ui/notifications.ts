@@ -350,12 +350,16 @@ function buildItem(text: string, kind: NoticeKind, opts: NoticeOptions): Item {
     btn.addEventListener('click', () => {
       btn.disabled = true;
       btn.style.opacity = '0.6';
+      // 4.27.0（R27）：动作执行期间暂停 3s 自动消失；否则慢恢复成功后通知已没了、用户看不到反馈。
+      item.remaining = Number.POSITIVE_INFINITY;
       void (async () => {
         try {
           await opts.onAction!();
         } finally {
           btn.disabled = false;
           btn.style.opacity = '';
+          // 成功时 complete() 已把 remaining 重置并摘掉按钮；失败/未完成则恢复倒计时。
+          if (items.has(item) && item.buttonWrap) item.remaining = NOTICE_LIFETIME_MS;
         }
       })();
     });

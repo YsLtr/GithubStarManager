@@ -53,7 +53,7 @@ const clone = value => value === undefined ? value : structuredClone(value);
 global.GM_getValue = (key, fallback) => store.has(key) ? clone(store.get(key)) : fallback;
 global.GM_setValue = (key, value) => { storageWrites.push(key); store.set(key, clone(value)); };
 global.localStorage = { getItem: key => mirror.get(key) ?? null, setItem: (key, value) => mirror.set(key, value), removeItem: key => mirror.delete(key) };
-const { targets: t, repositories: api, writes, queue, restore, sync, tombstone, tombstoneCheck } = require('./.build/api.cjs');
+const { targets: t, repositories: api, writes, queue, restore, sync, tombstone, tombstoneCheck, identity } = require('./.build/api.cjs');
 const API = 'https://api.github.com';
 let calls = [];
 let requestExpectations = [];
@@ -270,9 +270,33 @@ async function test(name, fn) {
   });
   await test('batch stops after low-budget failure before attempting another target', async () => {
     store.set('github_pat', 'ghp_test');
+    // 4.27.0：restoreOne 会先确认宽限期备份仍在（R17）；测试的低额度失败需要真实的 pending 条目。
+    store.set('stars_pending_delete_999', {
+      12: { name: '', unstarredAt: clock, _tags: ['a'] },
+      13: { name: '', unstarredAt: clock, _tags: ['b'] },
+    });
     const done = mock([metadata('12', '', { headers: { 'x-ratelimit-remaining': '9' } })]);
     const result = await restore.restoreMany([{ repoId: '12', name: '' }, { repoId: '13', name: '' }]);
     assert.equal(result.cancelled, true); assert.equal(result.failed.length, 1); done();
+  });
+  await test('aborting a queued restore cancels it before any request', async () => {
+    store.set('github_pat', 'ghp_test');
+    store.set('stars_pending_delete_999', { 12: { name: '', unstarredAt: clock, _tags: ['a'] } });
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const blocker = queue.enqueueMutation({ key: 'block:restore-abort', label: 'block', run: async () => { await gate; return { ok: true }; } });
+    const ac = new AbortController();
+    const noRequest = mock([]);
+    const running = restore.restoreMany([{ repoId: '12', name: '' }], { signal: ac.signal });
+    ac.abort();
+    release();
+    const summary = await running;
+    assert.equal(summary.cancelled, true);
+    assert.equal(summary.succeeded, 0);
+    assert.equal(summary.total, 1);
+    await blocker.done;
+    noRequest();
+    assert.ok(store.get('stars_pending_delete_999')['12'], 'queued item was never sent; pending remains');
   });
   await test('full-body sync refreshes renamed repository without per-repo lookup', async () => {
     store.set('github_pat', 'ghp_test'); store.set('stars_repo_cache', { 12: { name: 'old/repo' } });
@@ -353,6 +377,31 @@ async function test(name, fn) {
     const again = await sync.runFullSync('auto');
     assert.equal(again.unstarred, 0);
     assert.equal(store.get('stars_repo_cache')['12'].tombstone, undefined); done2();
+  });
+  await test('hybrid 304 slice excludes tombstone entries (tombstone stays, count correct)', async () => {
+    store.set('github_pat', 'ghp_test');
+    const cache = {};
+    cache[1] = { name: 'dead/one', starredAt: new Date(clock).toISOString(), tombstone: { at: clock - 1000, status: 404 } };
+    for (let id = 2; id <= 151; id++) {
+      cache[id] = { name: `old/r${id}`, starredAt: new Date(clock - (id - 1) * 1000).toISOString() };
+    }
+    store.set('stars_repo_cache', cache);
+    store.set('stars_full_sync_meta', { etags: ['"p1"', '"p2"'], tailEtag: '"tail"', lastFullSyncAt: clock, count: 150 });
+    const page2Body = Array.from({ length: 50 }, (_, i) => {
+      const id = 102 + i;
+      return { starred_at: cache[id].starredAt, repository: { id, full_name: cache[id].name } };
+    });
+    const done = mock([
+      { url: `${API}/user/starred?per_page=100&page=1&sort=created&direction=desc`, status: 304 },
+      { url: `${API}/user/starred?per_page=100&page=2&sort=created&direction=desc`, status: 200, body: page2Body, headers: { etag: '"p2-new"', 'x-ratelimit-remaining': '100' } },
+      { url: `${API}/user/starred?per_page=100&page=3&sort=created&direction=desc`, status: 200, body: [], headers: { etag: '"tail-new"' } },
+    ]);
+    const result = await sync.runFullSync('auto');
+    done();
+    assert.equal(result.total, 150);
+    assert.ok(store.get('stars_repo_cache')['1'].tombstone, 'tombstone must survive a hybrid sync');
+    assert.deepEqual(Object.keys(store.get('stars_repo_cache')).sort((a, b) => Number(a) - Number(b)).map(Number), Array.from({ length: 151 }, (_, i) => i + 1));
+    assert.equal(store.get('stars_full_sync_meta').count, 150);
   });
   await test('tombstone helpers list and delete tombstones with their tags/notes', () => {
     store.set('stars_repo_cache', {
@@ -601,7 +650,43 @@ async function test(name, fn) {
       done();
     }
   });
-  await require('./review-timeout.cjs')({ test, api, queue, mock, metadata, state });
+  await test('sync B restores a name-key pending entry by full name into numeric keys', async () => {
+    store.set('github_pat', 'ghp_test');
+    store.set('stars_pending_delete_999', { 'new/repo': { name: 'new/repo', unstarredAt: clock, _tags: ['keep'], _note: 'note' } });
+    const done = mock([{ url: `${API}/user/starred?per_page=100&page=1&sort=created&direction=desc`, status: 200,
+      body: [{ starred_at: new Date(clock).toISOString(), repository: { id: 12, full_name: 'new/repo' } }], headers: { etag: '"one"' } }]);
+    const result = await sync.runFullSync('auto');
+    done();
+    assert.equal(result.restored, 1);
+    assert.equal(store.get('stars_repo_cache')['12'].name, 'new/repo');
+    assert.deepEqual(store.get('stars_tags_999')['12'], ['keep']);
+    assert.equal(store.get('stars_notes_999')['12'], 'note');
+    assert.deepEqual(store.get('stars_pending_delete_999'), {});
+  });
+
+  await test('expired pending is deleted only after a content-changing sync confirms absence', async () => {
+    // 1) 全 304：不确认，保留过期 pending（load/safe cleanup 也不删）
+    store.set('github_pat', 'ghp_test');
+    store.set('stars_pending_delete_999', { 12: { name: 'gone/repo', unstarredAt: clock - 25 * 3600_000, _tags: ['old'] } });
+    store.set('stars_full_sync_meta', { etags: ['"p1"'], tailEtag: '"tail"', lastFullSyncAt: clock, count: 1 });
+    const done1 = mock([1, 2].map((page) => ({ url: `${API}/user/starred?per_page=100&page=${page}&sort=created&direction=desc`, status: 304 })));
+    const unchanged = await sync.runFullSync('auto');
+    done1();
+    assert.equal(unchanged.total, 1);
+    assert.ok(store.get('stars_pending_delete_999')['12'], '304 must not delete expired-only pending');
+
+    // 2) 有内容变化的同步（空表）：确认未 star → 删除过期 pending
+    reset();
+    store.set('github_pat', 'ghp_test');
+    store.set('stars_pending_delete_999', { 12: { name: 'gone/repo', unstarredAt: clock - 25 * 3600_000, _tags: ['old'] } });
+    const done2 = mock([{ url: `${API}/user/starred?per_page=100&page=1&sort=created&direction=desc`, status: 200, body: [], headers: { etag: '"empty"' } }]);
+    const synced = await sync.runFullSync('auto');
+    done2();
+    assert.equal(synced.total, 0);
+    assert.equal(store.get('stars_pending_delete_999')?.['12'], undefined);
+  });
+
+  await require('./review-timeout.cjs')({ test, api, writes, identity, queue, mock, metadata, state });
   await require('./review-targets.cjs')({ test, mock, metadata, state, store, t, restore });
   console.log(`API regression: ${passed} passed`);
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -33,74 +33,166 @@ declare const GM_download:
 const LS_PREFIX = 'github-star-manager::';
 /** 敏感键：只存 GM、绝不进 localStorage 镜像（PAT 已是强制 API 的硬门槛，泄露面必须收紧） */
 const SENSITIVE_KEYS = new Set<string>(['github_pat']);
-function lsRead(key: string): unknown {
+/** GM 写入结果（4.27.0）：调用方必须能区分“真的落盘了”和“只写进了镜像/两边都失败”。
+ *  `ok` 表示至少一个持久通道成功（敏感键只有 GM 一个通道）。 */
+export interface GmWriteResult {
+  ok: boolean;
+  gm: boolean;
+  ls: boolean;
+}
+/** 用哨兵判断「GM 里到底有没有这个键」。不能用“值等于默认值”判断 —— 标签/备注/宽限期
+ *  清空后的合法值就是默认的 `{}`，旧实现会把它误判成“GM 没有值”，再把旧镜像回灌回来。 */
+const GM_MISSING = '\u0000__gsm_missing__';
+
+/** localStorage 镜像信封（4.27.0）：dirty=true 表示这份镜像比 GM 新、是上次 GM 写失败时的落点。
+ *  dirty 与 value 写在**同一个 LS 键**里 —— 不再有“先写镜像再写 dirty 标记”之间的崩溃窗。 */
+interface MirrorEnvelope {
+  __gsmMirror: 1;
+  dirty: boolean;
+  value: unknown;
+}
+
+function lsRemove(key: string): void {
+  try {
+    localStorage.removeItem(LS_PREFIX + key);
+  } catch {
+    /* 忽略 */
+  }
+}
+
+/** 读镜像：新格式返回 { value, dirty }；旧版本写入的裸值按 dirty=false 兼容。 */
+function lsReadEnvelope(key: string): { value: unknown; dirty: boolean } | undefined {
   try {
     const raw = localStorage.getItem(LS_PREFIX + key);
-    return raw === null ? undefined : JSON.parse(raw);
+    if (raw === null) return undefined;
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && (parsed as Partial<MirrorEnvelope>).__gsmMirror === 1 && 'value' in parsed) {
+      const env = parsed as MirrorEnvelope;
+      return { value: env.value, dirty: env.dirty === true };
+    }
+    return { value: parsed, dirty: false };
   } catch {
     return undefined;
   }
 }
 
-function lsWrite(key: string, value: unknown): void {
-  // 敏感键拒写镜像，并顺手清理历史镜像残留
-  if (SENSITIVE_KEYS.has(key)) {
-    try {
-      localStorage.removeItem(LS_PREFIX + key);
-    } catch {
-      /* 忽略 */
-    }
-    return;
-  }
+/** 写镜像信封。敏感键永不调用（见 gmSet/gmGet 的敏感分支）。返回是否真的写入。 */
+function lsWriteEnvelope(key: string, value: unknown, dirty: boolean): boolean {
   try {
-    localStorage.setItem(LS_PREFIX + key, JSON.stringify(value));
+    const env: MirrorEnvelope = { __gsmMirror: 1, dirty, value };
+    localStorage.setItem(LS_PREFIX + key, JSON.stringify(env));
+    return true;
   } catch (e) {
     console.error('[github-star-manager] localStorage 写入失败', e);
+    return false;
   }
 }
 
 export function gmGet<T>(key: string, defaultValue: T): T {
+  const sensitive = SENSITIVE_KEYS.has(key);
+  // 敏感键不接受任何镜像来源（历史上曾写入的残留也清掉）
+  if (sensitive) lsRemove(key);
   if (typeof GM_getValue === 'function') {
-    const gmValue = GM_getValue(key, defaultValue);
-    const lsValue = lsRead(key);
-    // GM 是默认值、localStorage 却有数据(此前 GM 缺席期间写入的)→ 迁移回 GM
-    if (lsValue !== undefined && JSON.stringify(gmValue) === JSON.stringify(defaultValue)) {
+    let gmValue: unknown;
+    let gmReadOk = true;
+    try {
+      gmValue = GM_getValue<unknown>(key, GM_MISSING);
+    } catch (e) {
+      gmReadOk = false;
+      console.error('[github-star-manager] GM_getValue 失败，回退 localStorage', e);
+      gmValue = GM_MISSING;
+    }
+    const mirror = sensitive ? undefined : lsReadEnvelope(key);
+    if (!sensitive && mirror?.dirty) {
+      // 上次 GM 没写成功、LS 是更新值（可能是 GM 缺席期间的写入，也可能是 GM 瞬时失败）。
+      // 读 LS 并尽量补写 GM；补写失败则保持 dirty，本次仍返回 LS 的新值。
       if (typeof GM_setValue === 'function') {
         try {
-          GM_setValue(key, lsValue);
-          // 敏感键迁移成功后立即清掉 localStorage 镜像（GM_setValue 抛错则保留镜像防丢）
-          if (SENSITIVE_KEYS.has(key)) {
-            try {
-              localStorage.removeItem(LS_PREFIX + key);
-            } catch {
-              /* 忽略 */
-            }
-          }
+          GM_setValue(key, mirror.value);
+          // 同一份值写回 GM 后把 dirty 清掉；这一步写失败也无害（dirty 镜像的值与 GM 相同）。
+          lsWriteEnvelope(key, mirror.value, false);
         } catch {
-          /* 迁移失败则维持现状,不影响读取 */
+          /* 继续返回 LS 的新值，dirty 保留 */
         }
       }
-      return lsValue as T;
+      return mirror.value as T;
     }
-    return gmValue;
+    if (gmReadOk && gmValue !== GM_MISSING) {
+      // GM 有值且镜像不新（或没有镜像）→ GM 权威。缺键（GM_MISSING）才允许迁移。
+      return gmValue as T;
+    }
+    if (!gmReadOk) {
+      // GM 读失败：不要拿 LS 去覆盖 GM（它可能比 GM 旧）；本次只读回退。
+      return (mirror ? mirror.value : defaultValue) as T;
+    }
+    if (!sensitive && mirror) {
+      // GM 真正缺键、LS 有值（此前 GM 缺席期间写入）→ 迁回 GM
+      if (typeof GM_setValue === 'function') {
+        try {
+          GM_setValue(key, mirror.value);
+          lsWriteEnvelope(key, mirror.value, false);
+        } catch {
+          // GM 仍写不进去：把镜像标成 dirty，后续读取继续优先它
+          lsWriteEnvelope(key, mirror.value, true);
+        }
+      } else {
+        lsWriteEnvelope(key, mirror.value, true);
+      }
+      return mirror.value as T;
+    }
+    return defaultValue;
   }
   // GM 缺席（非 TM / dev 挂载失败）→ 退到 localStorage 镜像。注意 PAT 因安全设计**不进镜像**，
   // 故这里读不到 token，症状是「同步报未配置 token」而用户明明配过 —— 必须显式说明。
   warnMissingGmApi('GM_getValue');
-  const lsValue = lsRead(key);
-  return lsValue === undefined ? defaultValue : (lsValue as T);
+  if (sensitive) return defaultValue;
+  const mirror = lsReadEnvelope(key);
+  return mirror === undefined ? defaultValue : (mirror.value as T);
 }
 
-export function gmSet(key: string, value: unknown): void {
-  if (typeof GM_setValue === 'function') {
-    try {
-      GM_setValue(key, value);
-    } catch (e) {
-      console.error('[github-star-manager] GM_setValue 失败,仅写 localStorage', e);
+export function gmSet(key: string, value: unknown): GmWriteResult {
+  const sensitive = SENSITIVE_KEYS.has(key);
+  if (sensitive) {
+    // 敏感键没有镜像通道：GM 成功才算成功；无论成败都清历史镜像
+    let gmOk = false;
+    if (typeof GM_setValue === 'function') {
+      try {
+        GM_setValue(key, value);
+        gmOk = true;
+      } catch (e) {
+        console.error('[github-star-manager] GM_setValue 失败', e);
+      }
     }
+    lsRemove(key);
+    return { ok: gmOk, gm: gmOk, ls: false };
   }
-  // 始终镜像到 localStorage:GM 缺席的会话也能读到最新数据
-  lsWrite(key, value);
+  if (typeof GM_setValue !== 'function') {
+    // GM 完全不可用：镜像就是唯一落点；dirty=true 保证下次 GM 可用时优先它并回写
+    const lsOk = lsWriteEnvelope(key, value, true);
+    return { ok: lsOk, gm: false, ls: lsOk };
+  }
+  // GM 可用：先把新值写成 dirty 镜像（与值同一 LS 键），再写 GM，最后清 dirty。
+  // - 崩溃在“镜像已写、GM 未写”：下次读取优先 dirty 镜像并补写 GM（等于把这次写完成）；
+  // - 崩溃在“GM 已写、dirty 未清”：dirty 镜像与 GM 是同一个值，再次读取/回写无害；
+  // - 镜像写失败：删掉旧镜像（避免旧 dirty 值在 GM 写成功后反超），GM 仍尝试。
+  const mirrorPrimed = lsWriteEnvelope(key, value, true);
+  let gmOk = false;
+  try {
+    GM_setValue(key, value);
+    gmOk = true;
+  } catch (e) {
+    console.error('[github-star-manager] GM_setValue 失败', e);
+  }
+  if (gmOk) {
+    // GM 已成功：把 dirty 清掉。若本次 dirty 镜像没写成功，再尝试写/删旧镜像，
+    // 避免旧 dirty 值在后续读取时反超这份成功的 GM 值。
+    const mirrorFinal = lsWriteEnvelope(key, value, false);
+    if (!mirrorFinal && !mirrorPrimed) lsRemove(key);
+    return { ok: true, gm: true, ls: mirrorFinal || mirrorPrimed };
+  }
+  // GM 失败：新 dirty 镜像若写成功，它就是唯一落点；若这次没写成，**保留旧镜像**（可能才是上一份最新副本）。
+  if (mirrorPrimed) return { ok: true, gm: false, ls: true };
+  return { ok: false, gm: false, ls: false };
 }
 
 /** 原生 DOM 插入样式(不依赖 GM_addStyle;document.head 未就绪时挂到 html 上)。返回节点供调用方持有句柄。 */
@@ -188,13 +280,25 @@ export function gmOpenInTab(url: string): void {
  *    故这类失败在此**不可观测**，只能由调用方的 alert 引导用户去 TM 设置加白名单。
  *  - 刻意不写 Blob + <a download> 兜底：那等于绕过 TM 的扩展名安全设置（用户已明确否决）。
  *  文档：https://www.tampermonkey.net/documentation.php?q=api:GM_download */
-export function gmDownloadFile(data: Blob, filename: string): boolean {
+export function gmDownloadFile(
+  data: Blob,
+  filename: string,
+  callbacks: { onload?: () => void; onerror?: (error: string) => void } = {},
+): boolean {
   if (typeof GM_download !== 'function') {
     warnMissingGmApi('GM_download');
     return false;
   }
   try {
-    GM_download({ url: data, name: filename });
+    GM_download({
+      url: data,
+      name: filename,
+      onload: callbacks.onload,
+      onerror: (err) => {
+        // TM 在“下载未开启/扩展名不在白名单/缺权限”时不抛错、只走 onerror；必须接住才能给用户反馈。
+        callbacks.onerror?.(err?.error || err?.details || 'unknown');
+      },
+    });
     return true;
   } catch (e) {
     console.error('[github-star-manager] GM_download 调用失败', e);

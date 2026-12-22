@@ -1,4 +1,4 @@
-import { gmGet, gmSet } from '../gm';
+import { gmGet, gmSet, type GmWriteResult } from '../gm';
 import { GRACE_PERIOD, STORAGE_KEYS } from '../constants';
 import { loadRepoCache, saveRepoCache } from './repoCache';
 import { getStorageUserId, getTags, saveTags, loadAllTags } from './tags';
@@ -24,49 +24,153 @@ function pendingDeleteKey(userId: string): string {
  * 归属 id 为空有两种情形：登出（无登录者）、以及「无 token 且页面取不到 meta」。
  * 两者都不得看到别人的数据 —— 旧实现下这里会读出**上一个登录者**的私密标签与备注。
  */
-export function loadPendingDelete(): PendingDeleteMap {
-  const userId = getStorageUserId();
+export function loadPendingDelete(owner?: string): PendingDeleteMap {
+  const userId = owner ?? getStorageUserId();
   if (!userId) return {};
   return gmGet<PendingDeleteMap>(pendingDeleteKey(userId), {});
 }
 
-/** 覆盖写入当前归属账号的宽限期备份；取不到归属 id ⇒ no-op（不写裸键） */
-export function savePendingDelete(all: PendingDeleteMap): void {
-  const userId = getStorageUserId();
+/** 覆盖写入当前归属账号的宽限期备份；取不到归属 id ⇒ no-op（不写裸键）。
+ *  返回底层写入结果（4.27.0）：备份没写成功就不能继续删缓存/清活区。 */
+export function savePendingDelete(all: PendingDeleteMap, owner?: string): GmWriteResult {
+  const userId = owner ?? getStorageUserId();
   if (!userId) {
     console.warn('[github-star-manager] 取不到归属账号，已跳过宽限期备份写入（避免写进无隔离的旧键）');
-    return;
+    return { ok: false, gm: false, ls: false };
   }
-  gmSet(pendingDeleteKey(userId), all);
+  return gmSet(pendingDeleteKey(userId), all);
+}
+
+/* ================================================================
+ * 4.27.0（D42）：本地权威数据交接的一致性
+ *
+ * 背景见 docs/robustness-audit-2026-12-16.md 与 docs/robustness-fix-proposals-2026-12-16.md：
+ * - restore 方向原来 cache → tags/note → 删 pending，崩溃在 cache 已写/标签未写会丢数据；
+ * - unstar 方向原来用当前活区无条件覆盖已有 pending，同步先到时会把备份清空；
+ * - cache 已删而活区未清时留下永远不被清理的孤儿。
+ *
+ * 本文件是这些合并/收敛规则的**唯一实现**：
+ * 1) 写序：恢复先写回活区、再写 cache、最后删 pending；unstar 先写 pending、再删 cache、最后清活区；
+ * 2) 合并：`pending` 优先 + 并集（标签/备注都不丢），空值不覆盖非空；unstarredAt 不因合并而重置；
+ * 3) `reconcilePending()`：加载时把 cache+pending、孤儿活区收敛到明确状态；同步 C 段/清理路径复用同一合并规则；
+ * 4) 名称键 pending 在可确认数字 ID 时归一到数字键（B/C 段、markRepoStarred）。
+ * ================================================================ */
+
+/** 标签并集：pending 在前（优先级），active 在后；去重、保序。 */
+function mergeTagLists(...lists: Array<string[] | undefined>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    for (const tag of list || []) {
+      if (seen.has(tag)) continue;
+      seen.add(tag);
+      out.push(tag);
+    }
+  }
+  return out;
+}
+
+/** 备注并集：pending 优先。任一方为空取另一方；一方包含另一方取超集；两个不同的非空文本用空行连接。
+ *  说明（用户 2026-12-22 裁定）：这里刻意做“并集”而不是“只补空”——冲突时保留两边文本，宁可脏也不丢。 */
+function mergeNoteTexts(...texts: Array<string | undefined>): string {
+  let out = '';
+  for (const raw of texts) {
+    const next = raw || '';
+    if (!next.trim()) continue;
+    if (!out.trim()) { out = next; continue; }
+    if (out === next) continue;
+    if (out.includes(next)) continue;
+    if (next.includes(out)) { out = next; continue; }
+    out = `${out}\n\n${next}`;
+  }
+  return out;
+}
+
+function sameTagList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((t, i) => t === b[i]);
 }
 
 /**
- * 单条查询：该仓库是否**仍在** 24h 宽限期内（4.14.0）。
- *
- * 判据与 `listRestorable` 逐字一致（`unstarredAt + GRACE_PERIOD > now`），但**渲染时现算** ——
- * 刻意不依赖 `cleanupExpiredUnstarred()` 是否跑过：它只在两处跑 —— `ensureStarsSetup()`
- * （`index.ts:54`）与**仓库详情页**（`index.ts:566`）—— 一个开着超过 24h 的标签页里，
- * 过期条目会一直挂在存储里。
- * 只看「pending 里有没有」就会显示一份早该消失的数据。
- *
- * @returns 在宽限期内的条目本身（含 `_tags` / `_note` 备份）；`null` = 不在（从未 unstar / 已超期）
+ * 一个仓库在 pending 里的所有候选键：优先数字/调用方给的 key；另按 fullName 精确匹配**非数字键**
+ * （历史/他人页回退产生的名称键）。不按名称去匹配别的数字键 —— 同名不同 ID 不能混。
  */
-export function getPendingInGrace(repoId: string, now = Date.now()): PendingDeleteEntry | null {
-  if (!repoId) return null;
-  const entry = loadPendingDelete()[repoId];
-  if (!entry) return null;
-  return (entry.unstarredAt || 0) + GRACE_PERIOD > now ? entry : null;
+function findPendingKeys(pending: PendingDeleteMap, repoId: string, fullName = '', sourceKey = ''): string[] {
+  const keys: string[] = [];
+  if (repoId && Object.prototype.hasOwnProperty.call(pending, repoId)) keys.push(repoId);
+  if (sourceKey && sourceKey !== repoId && Object.prototype.hasOwnProperty.call(pending, sourceKey)) keys.push(sourceKey);
+  const names = new Set<string>();
+  const n1 = repoFullName(fullName);
+  if (n1) names.add(n1.toLowerCase());
+  const n2 = repoFullName(repoId);
+  if (n2) names.add(n2.toLowerCase());
+  if (names.size > 0) {
+    for (const key of Object.keys(pending)) {
+      if (keys.includes(key)) continue;
+      if (numericRepoId(key)) continue; // 数字键只认 ID，不能凭名称合并另一个 ID
+      const name = repoFullName(pending[key].name || '');
+      if (name && names.has(name.toLowerCase())) keys.push(key);
+    }
+  }
+  return keys;
 }
 
-/** 宽限期备份里的一条可恢复条目（恢复窗口与简报用） */
+/** 供同步/检查/UI 共用的“这个仓库有没有 pending”判据（数字键或可确认的名称键）。 */
+export function findPendingKey(pending: PendingDeleteMap, repoId: string, fullName = ''): string | null {
+  return findPendingKeys(pending, repoId, fullName)[0] ?? null;
+}
+
+/** 读取若干键下的活区标签/备注，按“主键在前”合并（不写盘）。 */
+function collectLive(keys: string[], owner?: string): { tags: string[]; note: string } {
+  const tagLists: string[][] = [];
+  const notes: string[] = [];
+  const seen = new Set<string>();
+  for (const key of keys) {
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const tags = getTags(key, owner);
+    if (tags.length > 0) tagLists.push(tags);
+    const note = getNote(key, owner);
+    if (note) notes.push(note);
+  }
+  return { tags: mergeTagLists(...tagLists), note: mergeNoteTexts(...notes) };
+}
+
+/**
+ * 单条查询：当前 pending 里的条目（**不再按墙钟隐藏过期项**）。
+ *
+ * 4.27.0 起：24h 只是“可以开始清理”的条件，不是“从 UI 消失”的条件。清理必须等一次成功同步
+ * 确认远端仍未 star（或数据已在别处有副本），否则过期条目会继续留在窗口里（标“已到期，待同步确认”）。
+ * 仍支持按数字键/名称键双查：缓存里已有该仓库时，用它的 name 去找名称键 pending。
+ *
+ * @returns 条目本身（可能已到期）；`null` = 没有 pending
+ */
+export function getPendingInGrace(repoId: string, _now = Date.now(), owner?: string): PendingDeleteEntry | null {
+  if (!repoId) return null;
+  const pending = loadPendingDelete(owner);
+  const direct = pending[repoId];
+  if (direct) return direct;
+  // 不读整表缓存就能确认的匹配（源键/同名）先查；正常全是数字键时到这里就结束。
+  const sameKey = findPendingKey(pending, repoId, '');
+  if (sameKey) return pending[sameKey];
+  // 只有确实存在“非数字键 pending”时才读整表缓存找名称提示（旧版/他人页回退产生的名称键）。
+  // 否则每张卡都会多一次 loadRepoCache() 深拷贝（审计发现）。
+  if (!Object.keys(pending).some((k) => !numericRepoId(k))) return null;
+  const cacheName = loadRepoCache()[repoId]?.name || '';
+  const key = findPendingKey(pending, repoId, cacheName);
+  return key ? pending[key] : null;
+}
+
+/** 宽限期备份里的一条可恢复条目（恢复窗口用） */
 export interface RestorableEntry {
   repoId: string;
   /** `owner/repo`（优先取缓存过的 name，缺失时退回 repoId） */
   name: string;
   /** 入宽限区的时刻（ms） */
   unstarredAt: number;
-  /** 距 24h 宽限期结束的剩余毫秒数（>0；超期条目不在列表里） */
+  /** 距 24h 宽限期结束的剩余毫秒数（到期后为 0；是否清理由同步确认决定） */
   remainingMs: number;
+  /** true = 已到期、尚未被「确认删除」；仍可从窗口手动恢复 */
+  expired: boolean;
   /** 备份下来的标签（用于窗口里的说明） */
   tags: string[];
   /** 备份下来是否有备注 */
@@ -74,22 +178,22 @@ export interface RestorableEntry {
 }
 
 /**
- * 列出仍在宽限期内、可恢复的条目，剩余时间短的排前面（用户最该先处理的）。
- * 超期条目不会出现在列表里 —— ADR 0003：超期即删除标签/备注，不留墓碑行。
+ * 列出仍可恢复的条目（**包含已到期但尚未确认清理的条目**；`expired` 标记区分）。
+ * 排序：剩余时间短的（含已到期）在前。
  */
-export function listRestorable(now = Date.now()): RestorableEntry[] {
-  const pending = loadPendingDelete();
+export function listRestorable(now = Date.now(), owner?: string): RestorableEntry[] {
+  const pending = loadPendingDelete(owner);
   const out: RestorableEntry[] = [];
   for (const repoId in pending) {
     const e = pending[repoId];
     const at = e.unstarredAt || 0;
-    const remainingMs = at + GRACE_PERIOD - now;
-    if (remainingMs <= 0) continue;
+    const rawRemaining = at + GRACE_PERIOD - now;
     out.push({
       repoId,
       name: e.name || repoId,
       unstarredAt: at,
-      remainingMs,
+      remainingMs: Math.max(0, rawRemaining),
+      expired: rawRemaining <= 0,
       tags: e._tags || [],
       hasNote: !!(e._note && e._note.trim()),
     });
@@ -98,7 +202,7 @@ export function listRestorable(now = Date.now()): RestorableEntry[] {
   return out;
 }
 
-/** 剩余时长的可读文案（`23h 41m` / `41m` / `2m`） */
+/** 剩余时长的可读文案（`23h 41m` / `41m` / `2m`）。UI 对 expired 条目使用单独文案。 */
 export function formatRemaining(ms: number): string {
   const totalMinutes = Math.max(0, Math.floor(ms / 60000));
   const h = Math.floor(totalMinutes / 60);
@@ -110,112 +214,222 @@ export function formatRemaining(ms: number): string {
 
 /**
  * 记录 unstar：把数据移入待删除区（24h 宽限期），并备份标签与备注。
- * 宽限期内重新 star 可完整恢复（`markRepoStarred`）。
  *
- * ## 建立备份的判据：「**有东西要保全就必须建**」（4.14.0 修订）
+ * 4.27.0 起合并而不是覆盖：
+ * - 已有 pending（数字键或可确认的名称键）⇒ 保留既有 `unstarredAt`（未过期时）并**并集**合并标签/备注；
+ *   入参为空不覆盖非空（同步先把仓库搬进 pending、清空活区后，卡片回调再跑一次也不会把备份清空）；
+ * - 目标键统一为调用方给的 `repoId`（数字优先）；名称键候选会被删掉、数据搬到目标键；
+ * - 写入顺序：pending（含合并结果）→ 删 cache → 清活区。任一步失败就不继续清后面的东西。
  *
- * 旧实现是 `if (!cache[repoId]) return;` —— 只认本人整表缓存。那条判据在他人 stars 页上会漏：
- * 那页允许「点 star（只在 `viewContext` 的内存覆盖里，**不进缓存**）→ 给卡片加标签 → 点 unstar」，
- * 此时缓存里没有该仓库 ⇒ 直接 return ⇒ ① 数据不备份（宽限期里看不到标签）、② 活区**不被清空**
- * ⇒ 标签永久留在存储里，而只读卡片又没有删除入口，用户再也清不掉它。
- *
- * 现在只要满足任一条就建备份：本人缓存有该条目 / 调用方给了 `seed`（他人页卡片上的投影数据）/
- * 该仓库当下有非空标签或备注。三者皆无 = 无物可保 ⇒ 什么都不做（与旧行为一致）。
- *
- * 注：`cache[repoId]` 不存在时不写缓存（本来就没有可删的条目）。
- *
- * @param seed 他人 stars 页传入的投影数据 —— 它只存在于内存里，不落整表缓存（零网络、零缓存写入）
+ * @returns 是否完成本地提交（pending 已保存；cache/活区清理若失败会返回 false，但数据仍在 pending）。
  */
-export function markRepoUnstarred(repoId: string, seed?: RepoData): void {
+export function markRepoUnstarred(
+  repoId: string,
+  seed?: RepoData,
+  owner?: string,
+  extraCacheKeys: string[] = [],
+): boolean {
+  if (!repoId) return false;
   const cache = loadRepoCache();
-  const existing = cache[repoId];
-  const tags = getTags(repoId);
-  const note = getNote(repoId);
-  if (!existing && !seed && tags.length === 0 && !note) return;
+  const cacheKeys = [...new Set([repoId, ...extraCacheKeys].filter(Boolean))];
+  const existingKey = cacheKeys.find((k) => !!cache[k]);
+  const existing = existingKey ? cache[existingKey] : undefined;
+  const pending = loadPendingDelete(owner);
+  const nameHint = seed?.name || existing?.name || repoFullName(repoId) || '';
+  const keys = findPendingKeys(pending, repoId, nameHint);
+  const entries = keys.map((k) => pending[k]).filter((e): e is PendingDeleteEntry => !!e);
+  const live = collectLive([repoId, ...keys, ...extraCacheKeys], owner);
+  if (!existing && !seed && entries.length === 0 && live.tags.length === 0 && live.note === '') return true;
 
-  const pending = loadPendingDelete();
-  const entry = Object.assign({}, existing || seed || {}, {
-    name: seed?.name || existing?.name || '',
-    unstarredAt: Date.now(),
-    _tags: tags,
-    _note: note,
+  const now = Date.now();
+  const liveTimes = entries
+    .map((e) => e.unstarredAt || 0)
+    .filter((at) => at > 0 && at + GRACE_PERIOD > now);
+  // 不续命：已有未过期备份时取最早的时刻；没有活条目（或全部已过期）时按新 unstar 重新计时。
+  const unstarredAt = liveTimes.length > 0 ? Math.min(...liveTimes) : now;
+  const primary = entries[0];
+  const base = existing || seed || primary || {};
+  const entry: PendingDeleteEntry = Object.assign({}, base, {
+    name: seed?.name || existing?.name || primary?.name || nameHint,
+    unstarredAt,
+    _tags: mergeTagLists(...entries.map((e) => e._tags), live.tags),
+    _note: mergeNoteTexts(...entries.map((e) => e._note), live.note),
   });
   // 墓碑只是「远端列表里消失」的标记；用户已主动取消这张卡，恢复后不该继续是灰的。
   delete entry.tombstone;
-  pending[repoId] = entry;
-  savePendingDelete(pending);
 
-  if (existing) {
-    delete cache[repoId];
-    saveRepoCache(cache);
+  const nextPending: PendingDeleteMap = { ...pending };
+  for (const key of keys) delete nextPending[key];
+  nextPending[repoId] = entry;
+  const savedPending = savePendingDelete(nextPending, owner);
+  if (!savedPending.ok) return false;
+
+  {
+    const fresh = loadRepoCache();
+    let cacheChanged = false;
+    for (const key of [...cacheKeys, ...keys]) {
+      if (fresh[key]) {
+        delete fresh[key];
+        cacheChanged = true;
+      }
+    }
+    if (cacheChanged && !saveRepoCache(fresh).ok) return false;
   }
-  saveTags(repoId, []);
-  saveNote(repoId, '');
+
+  let ok = true;
+  for (const key of [...cacheKeys, ...keys]) {
+    if (getTags(key, owner).length > 0) {
+      const r = saveTags(key, [], owner);
+      if (!r.ok) ok = false;
+    }
+    if (getNote(key, owner)) {
+      const r = saveNote(key, '', owner);
+      if (!r.ok) ok = false;
+    }
+  }
+  return ok;
 }
 
-/** 记录 re-star：从待删除区恢复数据、标签与备注 */
-export function markRepoStarred(repoId: string, resolvedName?: string): void {
-  const pending = loadPendingDelete();
-  if (!pending[repoId]) {
+/**
+ * 记录 re-star：从待删除区恢复数据、标签与备注，并写回缓存。
+ *
+ * 4.27.0 起的顺序与语义（D42）：
+ * 1. 先找 pending（数字键，或可确认的名称键）——找不到就只做原来的“更新缓存名称”；
+ * 2. **先补齐活区**：标签取 pending ∪ 活区（去重，pending 在前），备注取并集；不清空任何已有值；
+ * 3. 再写 cache：cache 已有该仓库时保留现有元数据（只更新 name），没有才从 pending 建条目；
+ * 4. 最后删 pending（重新读一遍，避免旧快照覆盖并发新增）；
+ * 5. 若 pending 键是名称键而目标为数字 ID，顺带把源键的活区清掉并归一到数字键。
+ *
+ * @returns 数据是否已安全落到活区/cache（pending 删除失败只记录，由 reconcile/同步清理）。
+ */
+export function markRepoStarred(repoId: string, resolvedName?: string, sourceKey?: string, owner?: string): boolean {
+  if (!repoId) return true;
+  const pending = loadPendingDelete(owner);
+  const keys = findPendingKeys(pending, repoId, resolvedName || '', sourceKey || '');
+  if (keys.length === 0) {
+    // 没有 pending 时只做 cache 的收尾：名称键缓存并入数字键（源键来自卡片回退名），
+    // 以及刷新名称。恢复/重启源键的缓存不会在这里新建条目。
     const cache = loadRepoCache();
-    if (resolvedName && cache[repoId] && cache[repoId].name !== resolvedName) {
+    let cacheChanged = false;
+    const srcKey = sourceKey && sourceKey !== repoId ? sourceKey : '';
+    if (srcKey && cache[srcKey]) {
+      if (!cache[repoId]) {
+        const moved = Object.assign({}, cache[srcKey]);
+        if (resolvedName) moved.name = resolvedName;
+        cache[repoId] = moved;
+      } else if (resolvedName && cache[repoId].name !== resolvedName) {
+        cache[repoId].name = resolvedName;
+      }
+      delete cache[srcKey];
+      cacheChanged = true;
+    } else if (resolvedName && cache[repoId] && cache[repoId].name !== resolvedName) {
       cache[repoId].name = resolvedName;
-      saveRepoCache(cache);
+      cacheChanged = true;
     }
-    return;
+    return cacheChanged ? saveRepoCache(cache).ok : true;
   }
-  const entry = pending[repoId];
-  if (resolvedName) entry.name = resolvedName;
-  const tags = entry._tags || [];
-  const note = entry._note || '';
-  delete entry.unstarredAt;
-  delete entry._tags;
-  delete entry._note;
+  const entries = keys.map((k) => pending[k]).filter((e): e is PendingDeleteEntry => !!e);
+  const primary = entries[0];
+  const pendingTags = mergeTagLists(...entries.map((e) => e._tags));
+  const pendingNote = mergeNoteTexts(...entries.map((e) => e._note));
+  const live = collectLive([repoId, ...keys], owner);
+  const targetTags = mergeTagLists(pendingTags, live.tags);
+  const targetNote = mergeNoteTexts(pendingNote, live.note);
+
+  if (!sameTagList(getTags(repoId, owner), targetTags)) {
+    if (!saveTags(repoId, targetTags, owner).ok) return false;
+  }
+  if (getNote(repoId, owner) !== targetNote) {
+    if (!saveNote(repoId, targetNote, owner).ok) return false;
+  }
+
   const cache = loadRepoCache();
-  cache[repoId] = entry;
-  saveRepoCache(cache);
-  if (tags.length > 0) saveTags(repoId, tags);
-  if (note) saveNote(repoId, note);
-  delete pending[repoId];
-  savePendingDelete(pending);
+  let cacheChanged = false;
+  if (!cache[repoId]) {
+    // 源键（名称键）里可能有一份缓存（旧版/他人页回退产生）；优先用它保留元数据，然后清掉源键条目。
+    const sourceCacheKey = keys.find((k) => k !== repoId && cache[k] && !cache[k].tombstone);
+    const sourceCache = sourceCacheKey ? cache[sourceCacheKey] : undefined;
+    const entry: PendingDeleteEntry = Object.assign({}, sourceCache || primary);
+    delete entry.unstarredAt;
+    delete entry._tags;
+    delete entry._note;
+    delete entry.tombstone;
+    entry.name = resolvedName || sourceCache?.name || primary.name || repoFullName(repoId) || '';
+    cache[repoId] = entry;
+    cacheChanged = true;
+  } else {
+    // cache 已有该仓库：保留本地元数据，但恢复成功意味着“已 star”，旧的墓碑判定不再成立。
+    if (cache[repoId].tombstone) { delete cache[repoId].tombstone; cacheChanged = true; }
+    if (resolvedName && cache[repoId].name !== resolvedName) { cache[repoId].name = resolvedName; cacheChanged = true; }
+  }
+  // 源键（名称键）的缓存条目并入数字键后删除，避免同一仓库出现两张卡（审计发现）。
+  for (const key of keys) {
+    if (key === repoId) continue;
+    if (cache[key]) { delete cache[key]; cacheChanged = true; }
+  }
+  if (cacheChanged && !saveRepoCache(cache).ok) return false;
+
+  // 名称键的旧活区已并入目标键，清掉以避免同一数据出现两份；失败只记录（数据仍在目标键）。
+  for (const key of keys) {
+    if (key === repoId) continue;
+    if (getTags(key, owner).length > 0 && !saveTags(key, [], owner).ok) {
+      console.warn(`[github-star-manager] 恢复后清理源标签失败（${key}），已留在源键`);
+    }
+    if (getNote(key, owner) && !saveNote(key, '', owner).ok) {
+      console.warn(`[github-star-manager] 恢复后清理源备注失败（${key}），已留在源键`);
+    }
+  }
+
+  // 最后删 pending：重新读，只删仍存在的那几个键，避免用旧快照覆盖并发写入的其他条目。
+  const latest = loadPendingDelete(owner);
+  let changed = false;
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(latest, key)) {
+      delete latest[key];
+      changed = true;
+    }
+  }
+  if (changed) {
+    const r = savePendingDelete(latest, owner);
+    if (!r.ok) console.error('[github-star-manager] 恢复成功后删除宽限期备份失败；数据已在缓存/活区，等待下次收敛', r);
+  }
+  return true;
 }
 
 /** 名称键恢复：写前预检并返回写后提交函数，两次均拒绝覆盖任何既有数字 ID 数据。
  * 这是当前恢复操作的目标规范化，不是旧版本存储迁移。数字 ID 入口沿用原恢复行为。
+ *
+ * 4.27.0：提交改为调用 `markRepoStarred(target.repoId, target.fullName)` —— 它会按名称找到
+ * 源 pending、并集合并、写数字键并从名称键删除源条目。写前/提交时的占用检查保持不变（先检查再动）。
  */
-export function prepareResolvedRestore(sourceKey: string, target: ResolvedRepoTarget): (() => boolean) | null {
-  if (sourceKey === target.repoId) return () => { markRepoStarred(sourceKey, target.fullName); return true; };
+export function prepareResolvedRestore(sourceKey: string, target: ResolvedRepoTarget, ownerArg?: string): (() => boolean) | null {
+  const owner = ownerArg ?? getStorageUserId();
+  if (sourceKey === target.repoId) return () => {
+    // 4.27.0：提交前确认备份仍在（另一个标签页的清理可能刚把它删掉）；没了就不能假装恢复成功。
+    if (!findPendingKey(loadPendingDelete(owner), sourceKey, target.fullName)) return false;
+    return markRepoStarred(sourceKey, target.fullName, undefined, owner);
+  };
   if (!repoFullName(sourceKey) || !numericRepoId(target.repoId)) return null;
-  const owner = getStorageUserId();
   const inspect = () => {
-    if (!owner || getStorageUserId() !== owner) return null;
-    const pending = loadPendingDelete();
+    if (!owner) return null;
+    // 显式 owner（4.27.0）：操作开始时捕获的归属优先；换 token 后仍把数据写回发起账号。
+    // 未显式指定时才保留原来的“当前归属已变则拒绝”保护。
+    if (ownerArg === undefined && getStorageUserId() !== owner) return null;
+    const pending = loadPendingDelete(owner);
     const cache = loadRepoCache();
-    const tags = loadAllTags();
-    const notes = loadAllNotes();
+    const tags = loadAllTags(owner);
+    const notes = loadAllNotes(owner);
     const has = (map: object, key: string) => Object.prototype.hasOwnProperty.call(map, key);
-    if (!has(pending, sourceKey) || [cache, pending, tags, notes].some(map => has(map, target.repoId)) ||
-      [cache, tags, notes].some(map => has(map, sourceKey))) return null;
+    if (!has(pending, sourceKey) || [cache, pending, tags, notes].some((map) => has(map, target.repoId)) ||
+      [cache, tags, notes].some((map) => has(map, sourceKey))) return null;
     return { pending, cache };
   };
   if (!inspect()) return null;
   return () => {
     // 网络在途可能有同步/导入写入目标；冲突时原备份原样保留，不猜测合并。
-    const state = inspect();
-    if (!state) return false;
-    const entry = { ...state.pending[sourceKey], name: target.fullName };
-    const tags = entry._tags || [];
-    const note = entry._note || '';
-    delete entry.unstarredAt;
-    delete entry._tags;
-    delete entry._note;
-    state.cache[target.repoId] = entry;
-    saveRepoCache(state.cache);
-    if (tags.length) saveTags(target.repoId, tags);
-    if (note) saveNote(target.repoId, note);
-    delete state.pending[sourceKey];
-    savePendingDelete(state.pending);
-    return true;
+    if (!inspect()) return false;
+    // sourceKey 可能是旧名称：仓库改名时它和远端解析出的新全名不同，必须显式传入。
+    return markRepoStarred(target.repoId, target.fullName, sourceKey, owner);
   };
 }
 
@@ -240,19 +454,24 @@ export function prepareResolvedRestore(sourceKey: string, target: ResolvedRepoTa
  * 3. **名字同理**（4.17.0 随 `data.repoNames` 加入）：已有条目的 `name` 优先，包里的名字只用来**补空**
  *    —— 空名字不得抹掉已有名字（数字 ID 仍可独立解析恢复地址）。
  *
- * **例外（重要）**：已有条目**已超期**时按「不存在」处理（新条目 + `unstarredAt = now`）。否则会
- * 造出一条「**出生即超期**」的条目：上层纪律 2 要求保留原 `unstarredAt`，而那个时刻已过 ⇒ 合并进去的
- * 导入数据既不会出现在恢复窗口（`listRestorable` 跳过超期条目），也不会出现在卡片上（`getPendingInGrace`
- * 渲染时现算）⇒ 等于把刚导入的标签/备注写进一个**谁也读不到**的地方。超期条目按 ADR 0003 本来就算已删除
- * （不留墓碑行），所以这里当它不存在、重新起 24h 计时。
+ * **例外（重要）**：已有条目**已超期**时按「不存在」处理（新条目 + `unstarredAt = now`）。这条 D39 规则
+ * 产生时，超期条目在恢复窗口/卡片上都不可见（`listRestorable` 曾跳过超期，`getPendingInGrace` 曾按墙钟隐藏）；
+ * 若保留旧的 `unstarredAt`，导入的标签/备注会写进一个谁也读不到的地方。4.27.0 起窗口/卡片已不再按墙钟隐藏
+ * 过期未确认条目，但导入合并仍沿用这条已有规则（未改）；新条目重新起 24h 计时，避免导入把“已到期”状态
+ * 直接带进来。
  *
  * @returns 该仓库此刻是否处于宽限期；`false` = 无物可接管且此前没有条目（什么都没做）
  */
-export function addPendingFromImport(repoId: string, tags: string[], note: string, name = ''): boolean {
+export function planAddPendingFromImport(
+  pending: PendingDeleteMap,
+  repoId: string,
+  tags: string[],
+  note: string,
+  name = '',
+  now = Date.now()
+): boolean {
   if (!repoId) return false;
-  const pending = loadPendingDelete();
   const existing = pending[repoId];
-  const now = Date.now();
   const live = existing && (existing.unstarredAt || 0) + GRACE_PERIOD > now ? existing : undefined;
 
   const hasTags = tags.length > 0;
@@ -269,8 +488,13 @@ export function addPendingFromImport(repoId: string, tags: string[], note: strin
     _note: hasNote ? note : live?._note || '',
   });
   pending[repoId] = entry;
-  savePendingDelete(pending);
   return true;
+}
+
+export function addPendingFromImport(repoId: string, tags: string[], note: string, name = '', owner?: string): boolean {
+  const pending = loadPendingDelete(owner);
+  if (!planAddPendingFromImport(pending, repoId, tags, note, name)) return false;
+  return savePendingDelete(pending, owner).ok;
 }
 
 /**
@@ -283,7 +507,8 @@ export function addPendingFromImport(repoId: string, tags: string[], note: strin
  * 三条纪律与 `addPendingFromImport()` 一致：空不覆盖非空、非空整体替换、不续命（已有活条目时取
  * **较早**的 `unstarredAt`）。已超时的包内条目一律当作不存在 ⇒ 返回 `'expired'`，什么都不写。
  */
-export function restorePendingFromExport(
+export function planRestorePendingFromExport(
+  pending: PendingDeleteMap,
   repoId: string,
   e: { name: string; tags: string[]; note: string; unstarredAt: number },
   now = Date.now()
@@ -292,7 +517,6 @@ export function restorePendingFromExport(
   const at = e.unstarredAt || 0;
   if (at + GRACE_PERIOD <= now) return 'expired';
 
-  const pending = loadPendingDelete();
   const existing = pending[repoId];
   const live = existing && (existing.unstarredAt || 0) + GRACE_PERIOD > now ? existing : undefined;
   const hasTags = e.tags.length > 0;
@@ -306,20 +530,157 @@ export function restorePendingFromExport(
     _note: hasNote ? e.note : live?._note || '',
   });
   pending[repoId] = entry;
-  savePendingDelete(pending);
   return 'restored';
 }
 
-/** 清理超过宽限期（24h）仍未 re-star 的待删除条目 */
-export function cleanupExpiredUnstarred(): void {
-  const pending = loadPendingDelete();
+export function restorePendingFromExport(
+  repoId: string,
+  e: { name: string; tags: string[]; note: string; unstarredAt: number },
+  now = Date.now(),
+  owner?: string
+): 'restored' | 'expired' | 'empty' {
+  const pending = loadPendingDelete(owner);
+  const result = planRestorePendingFromExport(pending, repoId, e, now);
+  if (result !== 'restored') return result;
+  return savePendingDelete(pending, owner).ok ? result : 'empty';
+}
+
+/* ================================================================
+ * 收敛（4.27.0，D42）
+ * ================================================================ */
+
+/**
+ * 把“cache 与 pending 并存 / cache 已删而活区有数据”这两种非稳定态收敛到明确状态。
+ * **不删除 pending**（远端确认由 fullSync C 段 / 清理负责），只搬数据：
+ *
+ * - cache 有该仓库（非墓碑）：pending 是备份、cache 说明本地已 star ⇒ 把 pending 并集补进活区，保留 pending；
+ * - cache 是墓碑：pending 优先（用户已取消或导入重建了宽限期）⇒ 删掉灰卡条目，按“cache 不存在”处理；
+ * - cache 没有：pending 是唯一权威 ⇒ 活区数据并集进 pending，然后清空活区（消除孤儿）。
+ *
+ * 只使用当前账号；调用点：ensureStarsSetup（同步前）、cleanup、必要的同步收尾。
+ */
+export function reconcilePending(owner?: string): void {
+  const pending = loadPendingDelete(owner);
+  const keys = Object.keys(pending);
+  if (keys.length === 0) return;
+  const cache = loadRepoCache();
+  let cacheChanged = false;
+  let pendingChanged = false;
+  const clearKeys: string[] = [];
+
+  for (const key of keys) {
+    const entry = pending[key];
+    if (!entry) continue;
+    const cacheEntry = cache[key];
+    const liveTags = getTags(key, owner);
+    const liveNote = getNote(key, owner);
+    if (cacheEntry && !cacheEntry.tombstone) {
+      // 本地已 star：把备份并集进活区（pending 在前）；pending 保留等远端确认。
+      const tags = mergeTagLists(entry._tags, liveTags);
+      const note = mergeNoteTexts(entry._note, liveNote);
+      if (!sameTagList(tags, liveTags)) {
+        if (!saveTags(key, tags, owner).ok) console.warn(`[github-star-manager] 收敛时写回标签失败（${key}）`);
+      }
+      if (note !== liveNote) {
+        if (!saveNote(key, note, owner).ok) console.warn(`[github-star-manager] 收敛时写回备注失败（${key}）`);
+      }
+      continue;
+    }
+    if (cacheEntry && cacheEntry.tombstone) {
+      // pending 优先：灰卡条目只是“远端不可访问”的旧判定，用户已取消 star（或导入出 pending）。
+      delete cache[key];
+      cacheChanged = true;
+    }
+    // cache 没有（或刚删掉墓碑）：pending 是唯一权威，把活区并集进去，之后再清空活区。
+    const tags = mergeTagLists(entry._tags, liveTags);
+    const note = mergeNoteTexts(entry._note, liveNote);
+    if (!sameTagList(tags, entry._tags || []) || note !== (entry._note || '')) {
+      entry._tags = tags;
+      entry._note = note;
+      pendingChanged = true;
+    }
+    if (liveTags.length > 0 || liveNote) clearKeys.push(key);
+  }
+
+  // 先落 pending（并集结果），成功后才清活区；失败则保留活区，数据不丢。
+  if (pendingChanged) {
+    const r = savePendingDelete(pending, owner);
+    if (!r.ok) {
+      console.error('[github-star-manager] 收敛：pending 写入失败，暂不清空活区');
+      return;
+    }
+  }
+  if (cacheChanged) {
+    if (!saveRepoCache(cache).ok) console.warn('[github-star-manager] 收敛：删除墓碑条目写盘失败');
+  }
+  for (const key of clearKeys) {
+    if (getTags(key, owner).length > 0 && !saveTags(key, [], owner).ok) {
+      console.warn(`[github-star-manager] 收敛：清空孤儿标签失败（${key}）`);
+    }
+    if (getNote(key, owner) && !saveNote(key, '', owner).ok) {
+      console.warn(`[github-star-manager] 收敛：清空孤儿备注失败（${key}）`);
+    }
+  }
+}
+
+/**
+ * 清理超过宽限期（24h）的待删除条目。
+ *
+ * 4.27.0（用户 2026-12-22 裁定）起不再“到期即删”：
+ * - `confirmed=false`（加载时）：只删除**数据已在别处有副本**的条目（cache 存在且非墓碑；先并集写回活区再删）；
+ *   其余过期条目保留（继续可见、可手动恢复）。
+ * - `confirmed=true`（一次成功且内容有变化的同步之后）：此时 A/B/C 已处理所有远端仍存在的仓库，
+ *   剩余过期 pending 即“远端确认未 star”，可以按 24h 规则删除。
+ * - 无 Token / 同步失败 ⇒ 从不调用 confirmed 路径，过期备份不会因墙钟被删。
+ */
+export function cleanupExpiredUnstarred(opts: { confirmed?: boolean; owner?: string } = {}): boolean {
+  const owner = opts.owner;
+  const pending = loadPendingDelete(owner);
   const now = Date.now();
+  const expired = Object.keys(pending).filter((key) => {
+    const at = pending[key].unstarredAt || 0;
+    return at > 0 && now - at > GRACE_PERIOD;
+  });
+  if (expired.length === 0) return false;
+  const cache = loadRepoCache();
+  const protectedKeys = new Set<string>();
+  let didChange = false;
+
+  for (const key of expired) {
+    const entry = pending[key];
+    if (!entry) continue;
+    const cacheEntry = cache[key];
+    if (cacheEntry && !cacheEntry.tombstone) {
+      // 重复安全：markRepoStarred 会先并集写回活区、再删 pending；cache 已有，所以删了也不丢数据。
+      // 不传 pending 的旧名字：cache 已存在时 markRepoStarred 会保留 cache 的名字，避免把旧名写回去。
+      if (!markRepoStarred(key, undefined, undefined, owner)) {
+        protectedKeys.add(key);
+        console.warn(`[github-star-manager] 过期备份的活区写回失败（${key}），暂不清理`);
+      } else {
+        didChange = true;
+      }
+    }
+  }
+  if (!opts.confirmed) return didChange;
+
+  // 同步确认后：重新读一遍，删除剩余过期条目；刚才写回失败的受保护条目不动。
+  const latest = loadPendingDelete(owner);
   let changed = false;
-  for (const repoId in pending) {
-    if (pending[repoId].unstarredAt && (now - pending[repoId].unstarredAt) > GRACE_PERIOD) {
-      delete pending[repoId];
+  for (const key of Object.keys(latest)) {
+    if (protectedKeys.has(key)) continue;
+    // 4.27.0：名称键 pending 无法用数字 ID 证明“远端确认未 star”（可能只是仓库改名没匹配上），
+    // 自动删除只对数字键（或历史短键）生效；合法的 owner/repo 名称键继续保留在窗口里，等用户恢复/手动处理。
+    if (repoFullName(key)) continue;
+    const at = latest[key].unstarredAt || 0;
+    if (at > 0 && now - at > GRACE_PERIOD) {
+      delete latest[key];
       changed = true;
     }
   }
-  if (changed) savePendingDelete(pending);
+  if (changed) {
+    const r = savePendingDelete(latest, owner);
+    if (!r.ok) console.error('[github-star-manager] 清理过期宽限期备份失败', r);
+    else didChange = true;
+  }
+  return didChange;
 }

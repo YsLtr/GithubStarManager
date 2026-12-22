@@ -46,6 +46,10 @@ export interface TombstoneCheckResult {
 export interface TombstoneCheckOptions {
   /** 取消令牌：在执行下一条之前检查；置 true 后不再发起新请求 */
   token?: { cancelled: boolean };
+  /** 4.27.0：操作级捕获的凭据（换 token 后仍用旧账号完成检查）。未传则用当前 token。 */
+  credential?: string;
+  /** 4.27.0：操作级捕获的归属（仅用于日志/一致性；墓碑 cache 是全局键）。 */
+  owner?: string;
   /**
    * 取消信号：触发后**立即**返回已获取的结果，不再等待正在进行的条目；
    * 当前条目若还在队列里会被撤销（`cancelQueued`），已经发出的请求不回滚、
@@ -77,7 +81,7 @@ export interface TombstoneCheckSummary {
  */
 export async function checkTombstone(
   entry: { repoId: string; name: string },
-  opts: { signal?: AbortSignal } = {},
+  opts: { signal?: AbortSignal; credential?: string; owner?: string } = {},
 ): Promise<TombstoneCheckResult> {
   const cancelledResult = (): TombstoneCheckResult => ({
     repoId: entry.repoId,
@@ -101,7 +105,7 @@ export async function checkTombstone(
   const handle = enqueueMutation<StarWriteOutcome>({
     key: repoTargetKey(target),
     label: entry.name,
-    run: () => setStarState(getToken(), target, true, () => {
+    run: () => setStarState(opts.credential ?? getToken(), target, true, () => {
       // 取消发生在「解析/排队」之后、真正写星之前 ⇒ 放弃这次写（不发 PUT/POST）
       if (opts.signal?.aborted) return false;
       const cache = loadRepoCache();
@@ -156,7 +160,20 @@ export async function checkTombstone(
   }
   if (outcome.ok) {
     // 名称可能已变化：写路径的 ID 解析返回当前全名，顺手刷新（旧名称本身可能就是 404 的来源）。
-    clearRepoTombstone(entry.repoId, outcome.target.fullName);
+    const cleared = clearRepoTombstone(entry.repoId, outcome.target.fullName);
+    if (!cleared) {
+      const stillThere = !!loadRepoCache()[entry.repoId]?.tombstone;
+      if (stillThere) {
+        // 远端已加星成功，但本地墓碑写盘失败：不要报“已移出异常列表”（下次开窗它又会回来）。
+        return {
+          repoId: entry.repoId,
+          name: outcome.target.fullName,
+          status: 'unknown',
+          httpStatus: 200,
+          message: '仓库已恢复访问并重新加星，但本地异常状态写入失败；请稍后重新检查或同步。',
+        };
+      }
+    }
     return {
       repoId: entry.repoId,
       name: outcome.target.fullName,
@@ -218,7 +235,7 @@ export async function checkTombstones(
       cancelled = true;
       break;
     }
-    const result = await checkTombstone(entry, { signal: opts.signal });
+    const result = await checkTombstone(entry, { signal: opts.signal, credential: opts.credential, owner: opts.owner });
     if (result.cancelled) {
       // 被取消：当前条目的结果丢弃，不再计入汇总，也不回调进度
       cancelled = true;

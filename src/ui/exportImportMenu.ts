@@ -16,7 +16,9 @@
  *   同步失败**不阻断**导入：未能确认的仓库一律进 24h 宽限期，提示里写死该补救窗口。
  */
 import { buildExportFilename } from '../constants';
-import { runFullSync } from '../fullSync';
+import { isSyncRunning, runFullSync, waitForCurrentSync } from '../fullSync';
+import { getToken } from '../tokenConfig';
+import { getStorageUserId } from '../storage/tags';
 import { gmDownloadFile, gmRegisterMenuCommand } from '../gm';
 import {
   applyImportPackage,
@@ -41,26 +43,38 @@ export function setAfterImportHandler(fn: AfterImportHandler | null): void {
 /* ---------------- 导出 ---------------- */
 
 function doExport(): void {
-  const pkg = buildExportPackage(); // userId 缺失时返回 null（未登录 / 取不到 ID）
-  if (!pkg) {
-    window.alert('导出失败：取不到当前 GitHub 用户 ID（未登录？）。');
-    return;
-  }
+  try {
+    const pkg = buildExportPackage(); // userId 缺失时返回 null（未登录 / 取不到 ID）
+    if (!pkg) {
+      window.alert('导出失败：取不到当前 GitHub 用户 ID（未登录？）。');
+      return;
+    }
 
-  const filename = buildExportFilename(pkg.user.id);
-  const blob = new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json' });
-  const ok = gmDownloadFile(blob, filename);
-  if (!ok) {
-    window.alert('下载未能启动：本脚本依赖 Tampermonkey 的 GM_download。请在 TM 设置（需 Advanced 模式）的「下载」区把 json 加入允许的扩展名，并确认下载功能已开启。');
-    return;
+    const filename = buildExportFilename(pkg.user.id);
+    const blob = new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json' });
+    const ok = gmDownloadFile(blob, filename, {
+      onerror: (err) => {
+        window.alert(
+          `下载失败（${err}）：请在 Tampermonkey 设置（需 Advanced 模式）的「下载」区把 json 加入允许的扩展名，` +
+            '并确认下载功能已开启。'
+        );
+      },
+    });
+    if (!ok) {
+      window.alert('下载未能启动：本脚本依赖 Tampermonkey 的 GM_download。请在 TM 设置（需 Advanced 模式）的「下载」区把 json 加入允许的扩展名，并确认下载功能已开启。');
+      return;
+    }
+    const extra: string[] = [];
+    if (pkg.data.tombstones) extra.push(`异常仓库 ${Object.keys(pkg.data.tombstones).length}`);
+    if (pkg.data.grace) extra.push(`宽限期 ${Object.keys(pkg.data.grace).length}`);
+    console.log(
+      `[github-star-manager] 已导出：${filename}（标签仓库 ${Object.keys(pkg.data.tags).length}、` +
+        `备注 ${Object.keys(pkg.data.notes).length}${extra.length ? '、' + extra.join('、') : ''}）`
+    );
+  } catch (e) {
+    console.error('[github-star-manager] 导出失败', e);
+    window.alert('导出失败：读取本地数据或生成文件时出错，未下载文件。');
   }
-  const extra: string[] = [];
-  if (pkg.data.tombstones) extra.push(`异常仓库 ${Object.keys(pkg.data.tombstones).length}`);
-  if (pkg.data.grace) extra.push(`宽限期 ${Object.keys(pkg.data.grace).length}`);
-  console.log(
-    `[github-star-manager] 已导出：${filename}（标签仓库 ${Object.keys(pkg.data.tags).length}、` +
-      `备注 ${Object.keys(pkg.data.notes).length}${extra.length ? '、' + extra.join('、') : ''}）`
-  );
 }
 
 /* ---------------- 导入 ---------------- */
@@ -97,14 +111,15 @@ function confirmText(pkg: ExportPackage, currentId: string, needSync: boolean): 
     `  但文件里没有（或为空）的标签/备注**不会**清空你本地的。\n` +
     `· 本机确认没有该 star（或本机尚未同步过）⇒ 放入 24 小时宽限期，\n` +
     `  期间 star 回来、或任意一次成功同步到「远端已 star」即自动恢复；\n` +
-    `  超过 24 小时仍未 star 的，其标签/备注会被删除。\n\n` +
+    `  超过 24 小时、且经一次成功同步确认仍未 star 的，其标签/备注会被删除；\n` +
+    `  没有可用的同步（例如未配置 Token）时不会自动删除。\n\n` +
     `文件里还带「异常仓库」与「取消 star 未满 24h」两类条目时，按各自原状态恢复：\n` +
     `· 异常仓库 ⇒ 回到网格（灰色卡片，描述 / 语言 / star 数一并恢复）；\n` +
     `· 宽限期条目 ⇒ 按文件里的原始时间继续倒计时，已超过 24 小时的直接丢弃。\n\n` +
     (needSync
       ? `本机尚未完成过一次完整同步，导入前会先自动同步一次以确认本地 star 记录。\n` +
         `若同步失败（例如未配置 Token），上面的仓库会全部进入 24 小时宽限期 ——\n` +
-        `请在 24 小时内完成一次同步，否则它们的标签/备注会被删除。\n\n`
+        `把 Token 配好后再做一次成功同步即可确认；没有可用的同步时不会自动删除。\n\n`
       : '') +
     `注意：导入会**覆盖**这些仓库本地的标签与备注（文件里没给的部分按上面的规则保留），\n` +
     `且不会自动备份，请确认已保存好当前数据。\n\n` +
@@ -112,76 +127,112 @@ function confirmText(pkg: ExportPackage, currentId: string, needSync: boolean): 
   );
 }
 
+/** 4.27.0：导入互斥（一次只允许一个导入流程；文件读取、预同步、应用、提示全程算）。 */
+let importBusy = false;
+
 /** 导入主流程：读文件 → 解析 → 校验 → confirm →（需要时先同步一次）→ 应用 → 收尾（重绘/提示） */
 function importFromFile(file: File): void {
+  if (importBusy) {
+    window.alert('已有一个导入在进行中，请等它结束后再导入。');
+    return;
+  }
+  importBusy = true;
   const reader = new FileReader();
   reader.onerror = () => {
+    importBusy = false;
     window.alert('读取文件失败，请重试。');
   };
   // 无整表缓存时要先 await 一次全量同步 ⇒ 回调必须是异步的
   reader.onload = async () => {
-    let raw: unknown;
     try {
-      raw = JSON.parse(String(reader.result));
-    } catch {
-      window.alert('文件不是合法的 JSON，已取消导入。');
-      return;
-    }
-
-    const result = validateExportPackage(raw);
-    if (!result.ok) {
-      // 校验失败：alert 报原因，且**不弹 confirm**（此时不存在可执行的操作）
-      window.alert(`导入已取消：${result.reason}`);
-      return;
-    }
-
-    const pkg = result.pkg;
-    // 「本机有没有完整整表缓存」决定导入要不要先同步一次（4.17.0）：分派依据是「本地确认已 star」，
-    // 而没有缓存就无从确认。**在 confirm 之前算**，好让用户在对话框里就看到会发生什么。
-    const needSync = !hasApiData();
-    if (!window.confirm(confirmText(pkg, pkg.user.id, needSync))) {
-      console.log('[github-star-manager] 导入已取消（用户取消确认）');
-      return;
-    }
-
-    if (needSync) {
-      pushNotice('导入前先同步一次，以确认本地 star 记录…', 'info');
+      let raw: unknown;
       try {
-        await runFullSync('button');
-      } catch (e) {
-        // 同步失败**不阻断**导入：未能确认的仓库一律进宽限期，提示里写死 24h 补救窗口。
-        //（未配置 Token 时 runFullSync 会自己打开配置横幅并报「未配置 Token」，这里只补一条日志。）
-        console.warn('[github-star-manager] 导入前的同步未能完成，未能确认的仓库将进入宽限期：', e);
+        raw = JSON.parse(String(reader.result));
+      } catch {
+        window.alert('文件不是合法的 JSON，已取消导入。');
+        return;
       }
-    }
 
-    let report: ImportReport;
-    try {
-      report = applyImportPackage(pkg);
-    } catch (e) {
-      console.error('[github-star-manager] 导入写入失败：', e);
-      window.alert(`导入写入失败：${e instanceof Error ? e.message : String(e)}`);
-      return;
-    }
+      const result = validateExportPackage(raw);
+      if (!result.ok) {
+        // 校验失败：alert 报原因，且**不弹 confirm**（此时不存在可执行的操作）
+        window.alert(`导入已取消：${result.reason}`);
+        return;
+      }
 
-    console.log(`[github-star-manager] 导入完成：${reportText(report)}`);
-    const pendingHint =
-      report.pendingAdded === 0
-        ? ''
-        : `\n\n${report.pendingAdded} 个仓库本地不存在，其标签/备注已放入 24 小时宽限期：` +
-          `\n· 重新 star、或任意一次成功同步到「远端已 star」，即自动恢复；` +
-          `\n· 24 小时内没有任何一次成功同步${report.cacheAvailable ? '' : '（本机尚未同步过）'}` +
-          `，这些标签/备注会被删除。`;
-    const graceHint =
-      report.graceExpired === 0
-        ? ''
-        : `\n\n文件里有 ${report.graceExpired} 个仓库的 24 小时宽限期已过，已按设计丢弃（不重建）。`;
-    window.alert(
-      `导入完成。\n\n${reportText(report)}${pendingHint}${graceHint}\n\n如需刷新仓库元数据，请点标题行 Sync 或 TM 菜单「🔄 立即全量同步」。`
-    );
-    afterImport?.(report);
+      const pkg = result.pkg;
+      // 4.27.0：在确认前捕获导入所属的账号与凭据。预同步/写入都用这组值，换 token 后仍为原账号完成（R13）。
+      const importOwner = pkg.user.id;
+      const importToken = getToken();
+      // 「本机有没有完整整表缓存」决定导入要不要先同步一次（4.17.0）：分派依据是「本地确认已 star」，
+      // 而没有缓存就无从确认。**在 confirm 之前算**，好让用户在对话框里就看到会发生什么。
+      const needSync = !hasApiData() || getStorageUserId() !== importOwner;
+      if (!window.confirm(confirmText(pkg, importOwner, needSync))) {
+        console.log('[github-star-manager] 导入已取消（用户取消确认）');
+        return;
+      }
+
+      // 导入确认后换 token（或原本缓存属于别的账号）→ 仍用导入开始时捕获的 token/owner 同步一次，
+      // 否则会拿 B 的星标列表决定 A 的标签写活区还是进宽限期（审计发现）。
+      const stillSameOwner = getStorageUserId() === importOwner;
+      if (needSync || !stillSameOwner) {
+        // 4.27.0：先等正在跑的那次同步（原来 runFullSync 的并发守卫会静默返回 null，导致“先同步一次”落空）。
+        if (isSyncRunning()) {
+          pushNotice('已有同步在进行中，等待它结束后再确认本地 star 记录…', 'info');
+          await waitForCurrentSync();
+        }
+        if (!hasApiData() || getStorageUserId() !== importOwner) {
+          pushNotice('导入前先同步一次，以确认本地 star 记录…', 'info');
+          try {
+            await runFullSync('button', { token: importToken, owner: importOwner });
+          } catch (e) {
+            // 同步失败**不阻断**导入：未能确认的仓库一律进宽限期，提示里写死 24h 补救窗口。
+            //（未配置 Token 时 runFullSync 会自己打开配置横幅并报「未配置 Token」，这里只补一条日志。）
+            console.warn('[github-star-manager] 导入前的同步未能完成，未能确认的仓库将进入宽限期：', e);
+          }
+        }
+      }
+
+      let report: ImportReport;
+      try {
+        report = applyImportPackage(pkg, importOwner);
+      } catch (e) {
+        console.error('[github-star-manager] 导入写入失败：', e);
+        window.alert(
+          `导入写入失败：${e instanceof Error ? e.message : String(e)}\n\n` +
+            '可能已写入了一部分（已用导入状态标记记录）；请修好原因后重新导入同一文件，' +
+            '下次打开 Stars 页时也会提示“上次导入可能未完成”。'
+        );
+        return;
+      }
+
+      console.log(`[github-star-manager] 导入完成：${reportText(report)}`);
+      const pendingHint =
+        report.pendingAdded === 0
+          ? ''
+          : `\n\n${report.pendingAdded} 个仓库本地不存在，其标签/备注已放入 24 小时宽限期：` +
+            `\n· 重新 star、或任意一次成功同步到「远端已 star」，即自动恢复；` +
+            `\n· 超过 24 小时且经一次成功同步确认仍未 star 才会删除；` +
+            `没有可用的同步（例如未配置 Token）时不会自动删除。`;
+      const graceHint =
+        report.graceExpired === 0
+          ? ''
+          : `\n\n文件里有 ${report.graceExpired} 个仓库的 24 小时宽限期已过，已按设计丢弃（不重建）。`;
+      window.alert(
+        `导入完成。\n\n${reportText(report)}${pendingHint}${graceHint}\n\n如需刷新仓库元数据，请点标题行 Sync 或 TM 菜单「🔄 立即全量同步」。`
+      );
+      afterImport?.(report);
+    } finally {
+      importBusy = false;
+    }
   };
-  reader.readAsText(file);
+  try {
+    reader.readAsText(file);
+  } catch (e) {
+    importBusy = false;
+    console.error('[github-star-manager] 读取导入文件失败', e);
+    window.alert('读取文件失败，请重试。');
+  }
 }
 
 /** 唤起导入大窗：全屏遮罩 + 中央拖放区。
