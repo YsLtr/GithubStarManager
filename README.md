@@ -27,7 +27,7 @@
 ### 标签与备注
 
 - 为任意仓库添加自定义标签（可多个）与备注。
-- 标签、备注**按 GitHub 登录账号隔离**，换账号不会读到别人的数据。
+- 标签、备注**按当前 Token 所属账号隔离**（没有 Token 时回退浏览器登录账号），换账号不会读到别人的数据。
 - 点击标签即可把它加入筛选；筛选栏的 Tags 菜单只列出当前结果里出现过的标签。
 
 ### 同步
@@ -50,7 +50,7 @@
 - TM 菜单「📤 导出数据（标签/备注）」导出单个 JSON：只包含**有标签或有备注**的仓库数据。
 - 「📥 导入数据（标签/备注）」在大窗里点击选择文件或直接拖入 JSON。
 - 导入规则（两种去向，**同一条胜负规则**）：**已 star 的仓库**写活区、**本地没 star 的**进 24 小时宽限期；两种情况下都是**文件里的标签/备注覆盖本地的**，而文件里**没给（或为空）**的部分则**保留**你本地的。
-- 导出包**不含 Token**、不含同步元数据（ETag 基线）、不含宽限期备份、不含**描述性**仓库元数据（语言 / star 数 / 描述 —— 那些由同步提供）；只随带每个仓库的**标识** `owner/repo`（供导入后手动恢复用）。包内带用户 ID，只能导入到同一账号。
+- 导出包**不含 Token**、不含同步元数据（ETag 基线）、不含普通仓库的**描述性**元数据（语言 / star 数 / 描述 —— 那些由同步提供）；随带每个仓库的**标识** `owner/repo`（供导入后手动恢复用），并在非空时带上**墓碑**元数据与**宽限期**条目的标签/备注（这两类没有别的重建路径）。包内带用户 ID，只能导入到同一账号。
 - 导入**通常不触发同步**（数据落盘即完成，是否拉远端由你自己决定）。唯一例外：本机还没同步过（没有整表缓存）时会先自动同步一次，用来确认哪些仓库本地已 star。导入时若某个仓库本地没有 star，它的标签/备注会进入 **24 小时宽限期**（期间 star 回来、或任意一次成功同步到远端已 star，即自动恢复；超过 24h 后要等成功同步确认远端仍未 star 才删除），提示里会写明数量。
 
 ### 他人的 Stars 页面
@@ -171,7 +171,7 @@ Lists 有最多32条以及 Lists 名称最多 32 个字符的限制，比较鸡�
 
 ### fine-grained Token 为什么加不了星？
 
-GitHub 目前不允许 fine-grained Token 对「不属于你、也不属于你所属组织」的公开仓库写星标。脚本检测到 `github_pat_` 前缀时不会拒绝配置，而是改用浏览器登录会话完成写操作（读路径不受影响）。详见 [docs/adr/0004](docs/adr/0004-write-requires-classic-pat.md) 与 [docs/adr/0006](docs/adr/0006-web-endpoint-write-fallback.md)。
+GitHub 目前不允许 fine-grained Token 对「不属于你、也不属于你所属组织」的公开仓库写星标。脚本检测到 `github_pat_` 前缀时不会拒绝配置，而是改用浏览器登录会话完成写操作（读路径不受影响）。详见 [写路径记录](docs/notes/2026-10-01-write-paths.md)。
 
 ---
 
@@ -186,7 +186,7 @@ pnpm build     # 产出 dist/github-star-manager.user.js
 
 技术栈：Vite 8 + [vite-plugin-monkey](https://github.com/lisonge/vite-plugin-monkey) 8 + TypeScript（strict），产物是单个无运行时依赖的 `.user.js`。
 
-开发环境配置（HMR 在 github.com 上的 CSP / Local Network Access 前置条件、`@grant` 只用 5 项的约束）与架构说明见 [DEVELOPER.md](DEVELOPER.md)；领域术语见 [CONTEXT.md](CONTEXT.md)；架构决策见 [docs/adr/](docs/adr/)。
+开发环境配置（HMR 在 github.com 上的 CSP / Local Network Access 前置条件、`@grant` 只用 5 项的约束）、架构说明与领域术语见 [docs/README.md](docs/README.md)；每次改动的问题 / 分析 / 方案 / 状态见 [docs/notes/](docs/notes/)。
 
 ---
 

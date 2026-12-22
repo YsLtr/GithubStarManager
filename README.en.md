@@ -27,7 +27,7 @@ It runs as a userscript (Tampermonkey / Violentmonkey) inside GitHub pages and i
 ### Tags and notes
 
 - Add your own tags (multiple per repo) and a note to any repository.
-- Tags and notes are **isolated per GitHub account**; switching accounts never reads someone else's data.
+- Tags and notes are **isolated per token account** (falling back to the signed-in GitHub account when no token is set); switching accounts never reads someone else's data.
 - Clicking a tag adds it to the filter; the Tags menu in the filter bar lists only the tags present in the current result set.
 
 ### Sync
@@ -50,7 +50,7 @@ It runs as a userscript (Tampermonkey / Violentmonkey) inside GitHub pages and i
 - TM menu "📤 导出数据（标签/备注）" exports a single JSON containing only repos that **have tags or a note**.
 - "📥 导入数据（标签/备注）" opens a large dialog where you can pick a file or drag a JSON in.
 - Import rule (two destinations, **one win/lose rule**): **already-starred repos** are written to the live area, **repos you have not starred** go into the 24-hour grace period; in both cases the file's tags/notes **overwrite** your local ones, while anything the file does **not** give (or gives as empty) **keeps** your local value.
-- The export contains **no token**, no sync metadata (ETag baselines), no grace-period backups and no **descriptive** repository metadata (language / stars / description — sync provides those). It only carries each repo's **identifier** (`owner/repo`), so imports can be restored by hand. It carries a user ID and can only be imported into the same account.
+- The export contains **no token**, no sync metadata (ETag baselines) and no **descriptive** metadata for ordinary repos (language / stars / description — sync provides those). It carries each repo's **identifier** (`owner/repo`) so imports can be restored by hand, plus (when non-empty) **tombstone** metadata and **grace-period** entries' tags/notes, which have no other way to be rebuilt. It carries a user ID and can only be imported into the same account.
 - Import **usually does not trigger a sync** (writing the data is the whole job; whether to pull from the remote is your call). The one exception: if this machine has never synced (no repo cache at all), a sync runs first so the script knows which repos you already star. If a repo in the file is not starred locally, its tags/note go into a **24-hour grace period** (re-star it, or let any successful sync find it starred remotely, and it is restored automatically; after 24h it is only deleted once a successful sync confirms the repo is still not starred). The count is shown in the completion dialog.
 
 ### Other users' Stars pages
@@ -167,7 +167,7 @@ Only in the userscript manager, under keys prefixed with `stars_`: the repositor
 
 ### Why can't a fine-grained token star repos?
 
-GitHub currently does not allow fine-grained tokens to write stars for public repositories that are neither yours nor your organization's. When the script sees a `github_pat_` prefix it doesn't refuse the configuration — it falls back to the browser's signed-in session for writes (reads are unaffected). See [docs/adr/0004](docs/adr/0004-write-requires-classic-pat.md) and [docs/adr/0006](docs/adr/0006-web-endpoint-write-fallback.md).
+GitHub currently does not allow fine-grained tokens to write stars for public repositories that are neither yours nor your organization's. When the script sees a `github_pat_` prefix it doesn't refuse the configuration — it falls back to the browser's signed-in session for writes (reads are unaffected). See [write-path notes](docs/notes/2026-10-01-write-paths.md).
 
 ---
 
@@ -182,7 +182,7 @@ pnpm build     # emits dist/github-star-manager.user.js
 
 Stack: Vite 8 + [vite-plugin-monkey](https://github.com/lisonge/vite-plugin-monkey) 8 + TypeScript (strict). The build artifact is a single `.user.js` with no runtime dependencies.
 
-Development environment setup (the CSP / Local Network Access prerequisites for HMR on github.com, and the 5-grant constraint) plus architecture notes are in [DEVELOPER.md](DEVELOPER.md) (Chinese); domain terminology in [CONTEXT.md](CONTEXT.md); architecture decisions in [docs/adr/](docs/adr/).
+Development environment setup (the CSP / Local Network Access prerequisites for HMR on github.com, and the 5-grant constraint), architecture notes and domain terminology are in [docs/README.md](docs/README.md) (Chinese); per-change problem / analysis / solution / status records are in [docs/notes/](docs/notes/).
 
 ---
 
